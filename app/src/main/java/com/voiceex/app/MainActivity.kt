@@ -94,11 +94,9 @@ private val Coral = Color(0xFFC85C47)
 private val Line = Color(0xFFDCE3DC)
 private const val DEFAULT_RECOGNITION_LANGUAGE = "en-US"
 private const val DEFAULT_PRIMARY_RECOGNITION_LANGUAGE = "ru-RU"
-private const val RECOGNITION_POSSIBLY_COMPLETE_SILENCE_MILLIS = 3_000
-private const val RECOGNITION_COMPLETE_SILENCE_MILLIS = 5_000
-private const val MAX_ANSWER_CHECK_DELAY_HALF_SECONDS = 10
-private const val ANSWER_CHECK_DELAY_STEP_MILLIS = 500L
-private const val DEFAULT_ANSWER_CHECK_DELAY_HALF_SECONDS = 0
+private const val MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS = 10
+private const val RECOGNITION_COMPLETE_SILENCE_STEP_MILLIS = 500L
+private const val DEFAULT_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS = 10
 private const val DEFAULT_ERROR_INCREMENT = 5
 private const val MAX_ERROR_INCREMENT = 10
 private const val DEFAULT_MISTAKE_REPETITIONS = 5
@@ -138,7 +136,7 @@ private data class PracticeUiState(
     val isPracticingWords: Boolean = false,
     val currentIndex: Int = 0,
     val isActive: Boolean = false,
-    val microphoneEnabled: Boolean = true,
+    val isPaused: Boolean = false,
     val feedback: String = "Choose Start to begin.",
     val recognitionStatus: String = "",
     val loadStatus: String = "Loading sample...",
@@ -159,15 +157,16 @@ private data class PracticeUiState(
     val recognitionSupportChecked: Boolean = false,
     val recognitionSupportCheckFailed: Boolean = false,
     val offlineRecognitionEnabled: Boolean = false,
-    val segmentedRecognitionEnabled: Boolean = true,
+    val segmentedRecognitionEnabled: Boolean = false,
     val offlineRecognitionStatus: String = "Checking on-device recognition...",
     val voiceStatus: String = "Loading voices...",
-    val answerCheckDelayHalfSeconds: Int = DEFAULT_ANSWER_CHECK_DELAY_HALF_SECONDS,
+    val recognitionCompleteSilenceHalfSeconds: Int = DEFAULT_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS,
     val errorIncrement: Int = DEFAULT_ERROR_INCREMENT,
     val workOnMistakeRepetitions: Int = 5,
     val workOnMistakeThreshold: Int = DEFAULT_MISTAKE_QUESTION_THRESHOLD,
     val directionReversedByAssetPath: Map<String, Boolean> = emptyMap(),
     val practiceQuestionOverride: List<Phrase>? = null,
+    val selectedAssetQuestions: List<Phrase> = emptyList(),
     val workOnMistakesAvailable: Boolean = false,
     val historySessions: List<PracticeSessionHistory> = emptyList(),
     val historyDetails: List<SessionQuestionDetail> = emptyList(),
@@ -178,27 +177,28 @@ private data class PracticeUiState(
     val assetQuestions: Map<String, List<Phrase>> = emptyMap(),
 ) {
     val activeQuestions: List<Phrase>
-        get() = practiceQuestionOverride ?: run {
-            val selectedPaths = selectedAssetPaths(assetHierarchy)
-            assetQuestions.entries
-                .filter { it.key in selectedPaths }
-                .flatMap { (assetPath, questions) ->
-                    val languageCode = dictionaryLanguageCode(assetPath) ?: "EN"
-                    questions.map { question ->
-                        question.copy(assetPath = assetPath)
-                            .withDirectionReversed(
-                                reversed = directionReversedByAssetPath[assetPath] == true,
-                                studyLanguageCode = languageCode,
-                                primaryLanguageCode = PRIMARY_LANGUAGE_CODE,
-                            )
-                    }
+        get() = practiceQuestionOverride ?: selectedAssetQuestions
+    fun buildSelectedAssetQuestions(): List<Phrase> {
+        val selectedPaths = selectedAssetPaths(assetHierarchy)
+        return assetQuestions.entries
+            .filter { it.key in selectedPaths }
+            .flatMap { (assetPath, questions) ->
+                val languageCode = dictionaryLanguageCode(assetPath) ?: "EN"
+                questions.map { question ->
+                    question.copy(assetPath = assetPath)
+                        .withDirectionReversed(
+                            reversed = directionReversedByAssetPath[assetPath] == true,
+                            studyLanguageCode = languageCode,
+                            primaryLanguageCode = PRIMARY_LANGUAGE_CODE,
+                        )
                 }
-                .sortedWith(
-                    compareByDescending<Phrase> { it.errorCount }
-                        .thenByDescending { it.frequency }
-                        .thenBy { it.questionId ?: Long.MAX_VALUE },
-                )
-        }
+            }
+            .sortedWith(
+                compareByDescending<Phrase> { it.errorCount }
+                    .thenByDescending { it.frequency }
+                    .thenBy { it.questionId ?: Long.MAX_VALUE },
+            )
+    }
     val studyLanguageCode: String
         get() = selectedAssetPaths(assetHierarchy)
             .firstNotNullOfOrNull(::dictionaryLanguageCode)
@@ -230,12 +230,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private var isListening = false
     private var awaitingRecognitionResult = false
     private var recognitionAttemptId = 0L
-    private var recognitionResultTimeout: Runnable? = null
-    private var recognitionStartTimeout: Runnable? = null
-    private var recognitionSupportTimeout: Runnable? = null
     private var recognitionSupportCheckId = 0L
-    private var pendingRecognitionRestart: Runnable? = null
-    private var pendingAnswerCheck: Runnable? = null
     private var utteranceId: String? = null
     private var speechContinuation: (() -> Unit)? = null
     private var practiceServiceStarted = false
@@ -262,13 +257,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
             .remove(FIRST_TRY_ATTEMPTED_KEY)
             .remove(FIRST_TRY_CORRECT_KEY)
             .apply()
-        loadSavedAnswerCheckDelay()
         loadSavedErrorIncrement()
         loadSavedMistakeRepetitions()
         loadSavedMistakeThreshold()
         loadSavedRecognitionLanguage()
         loadSavedOfflineRecognition()
         loadSavedSegmentedRecognition()
+        loadSavedRecognitionCompleteSilence()
         initializeSpeech()
         loadAssetDictionaries()
         setContent {
@@ -287,12 +282,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
                         onHierarchyChanged = ::saveAssetHierarchySelection,
                         onStartPractice = {
                             when {
-                                uiState.isActive -> resetPractice()
+                                uiState.isActive -> pausePractice()
+                                uiState.isPaused -> resumePractice()
                                 uiState.workOnMistakesAvailable -> startWorkOnMistakes(lastCompletedSessionId)
                                 else -> requestMicrophoneAndStart()
                             }
                         },
-                        onMicrophoneToggle = ::toggleMicrophone,
+                        onResetPractice = ::resetPractice,
                         onImport = ::importPhrases,
                         onSavePhrases = ::savePhrases,
                         onChooseRussianVoice = { saveVoice(it, true) },
@@ -301,7 +297,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
                         onChooseStudyRecognitionLanguage = ::saveStudyRecognitionLanguage,
                         onOfflineRecognitionChange = ::saveOfflineRecognition,
                         onSegmentedRecognitionChange = ::saveSegmentedRecognition,
-                        onAnswerCheckDelayChange = ::saveAnswerCheckDelay,
+                        onRecognitionSilenceChange = ::saveRecognitionCompleteSilence,
                         onMistakeRepetitionsChange = ::saveMistakeRepetitions,
                         onMistakeThresholdChange = ::saveMistakeThreshold,
                         onOpenHistory = ::loadHistory,
@@ -447,8 +443,26 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private fun loadSavedSegmentedRecognition() {
         uiState = uiState.copy(
             segmentedRecognitionEnabled = getPreferences(MODE_PRIVATE)
-                .getBoolean(SEGMENTED_RECOGNITION_KEY, true),
+                .getBoolean(SEGMENTED_RECOGNITION_KEY, false),
         )
+    }
+
+    private fun loadSavedRecognitionCompleteSilence() {
+        val preferences = getPreferences(MODE_PRIVATE)
+        val savedHalfSeconds = preferences.getInt(
+            RECOGNITION_COMPLETE_SILENCE_KEY,
+            preferences.getInt(LEGACY_RECOGNITION_SILENCE_KEY, DEFAULT_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS),
+        ).coerceIn(0, MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS)
+        uiState = uiState.copy(recognitionCompleteSilenceHalfSeconds = savedHalfSeconds)
+    }
+
+    private fun saveRecognitionCompleteSilence(halfSeconds: Int) {
+        val bounded = halfSeconds.coerceIn(0, MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS)
+        getPreferences(MODE_PRIVATE).edit()
+            .putInt(RECOGNITION_COMPLETE_SILENCE_KEY, bounded)
+            .remove(LEGACY_RECOGNITION_SILENCE_KEY)
+            .apply()
+        updateState { copy(recognitionCompleteSilenceHalfSeconds = bounded) }
     }
 
     private fun isOnDeviceRecognizerAvailable(): Boolean =
@@ -515,19 +529,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
         updateState { copy(segmentedRecognitionEnabled = enabled) }
     }
 
-    private fun loadSavedAnswerCheckDelay() {
-        val savedSteps = getPreferences(MODE_PRIVATE)
-            .getInt(ANSWER_CHECK_DELAY_KEY, DEFAULT_ANSWER_CHECK_DELAY_HALF_SECONDS)
-            .coerceIn(0, MAX_ANSWER_CHECK_DELAY_HALF_SECONDS)
-        uiState = uiState.copy(answerCheckDelayHalfSeconds = savedSteps)
-    }
-
-    private fun saveAnswerCheckDelay(halfSeconds: Int) {
-        val boundedSteps = halfSeconds.coerceIn(0, MAX_ANSWER_CHECK_DELAY_HALF_SECONDS)
-        getPreferences(MODE_PRIVATE).edit().putInt(ANSWER_CHECK_DELAY_KEY, boundedSteps).apply()
-        updateState { copy(answerCheckDelayHalfSeconds = boundedSteps) }
-    }
-
     private fun loadSavedErrorIncrement() {
         val saved = getPreferences(MODE_PRIVATE)
             .getInt(ERROR_INCREMENT_KEY, DEFAULT_ERROR_INCREMENT)
@@ -554,7 +555,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private fun saveMistakeRepetitions(value: Int) {
         val bounded = value.coerceIn(0, MAX_ERROR_INCREMENT)
         getPreferences(MODE_PRIVATE).edit().putInt(WORK_ON_MISTAKES_REPETITIONS_KEY, bounded).apply()
-        updateState { copy(workOnMistakeRepetitions = bounded) }
+        if (bounded == 0) lastCompletedSessionId = null
+        updateState {
+            copy(
+                workOnMistakeRepetitions = bounded,
+                workOnMistakesAvailable = if (bounded == 0) false else workOnMistakesAvailable,
+            )
+        }
     }
 
     private fun loadSavedMistakeThreshold() {
@@ -573,18 +580,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private fun loadRecognitionLanguages() {
         val recognizer = speechRecognizer ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            recognitionSupportTimeout?.let(mainHandler::removeCallbacks)
             val checkId = ++recognitionSupportCheckId
-            recognitionSupportTimeout = Runnable {
-                if (checkId != recognitionSupportCheckId) return@Runnable
-                recognitionSupportTimeout = null
-                setRecognitionLanguages(
-                    COMMON_ENGLISH_RECOGNITION_LANGUAGES,
-                    emptySet(),
-                    supportChecked = true,
-                    supportCheckFailed = true,
-                )
-            }.also { mainHandler.postDelayed(it, RECOGNITION_SUPPORT_TIMEOUT_MILLIS) }
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 20)
@@ -648,8 +644,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun finishRecognitionSupportCheck() {
-        recognitionSupportTimeout?.let(mainHandler::removeCallbacks)
-        recognitionSupportTimeout = null
         recognitionSupportCheckId++
     }
 
@@ -1027,7 +1021,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 currentIndex = 0,
                 practiceQuestionOverride = uiState.practiceQuestionOverride,
                 isActive = false,
-                microphoneEnabled = true,
                 feedback = "Starting practice.",
                 recognitionStatus = "",
                 reveal = null,
@@ -1041,23 +1034,27 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
     }
 
-    private fun toggleMicrophone() {
+    private fun pausePractice() {
         if (!uiState.isActive) return
-        val enabled = !uiState.microphoneEnabled
-        if (!enabled) cancelRecognition()
+        cancelRecognition()
+        cancelSpeech()
+        stopPracticeService()
         updateState {
             copy(
-                microphoneEnabled = enabled,
-                recognitionStatus = if (enabled) {
-                    "Microphone on. Listening for the current answer..."
-                } else {
-                    "Microphone off. The current question and practice session are unchanged."
-                },
+                isActive = false,
+                isPaused = true,
+                recognitionStatus = "Practice paused. The current question and session are saved.",
             )
         }
-        if (enabled && utteranceId == null && pendingSpeech == null) {
-            startListening(uiState.currentAnswerRecognitionLanguage)
+    }
+
+    private fun resumePractice() {
+        if (!uiState.isPaused) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+            return
         }
+        beginPrompt()
     }
 
     private fun resetPractice() {
@@ -1071,7 +1068,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
             copy(
                 currentIndex = 0,
                 isActive = false,
-                microphoneEnabled = true,
+                isPaused = false,
                 firstTryRating = FirstTryRating(),
                 reveal = null,
                 feedback = "Choose Start to begin.",
@@ -1085,6 +1082,18 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
     private fun startWorkOnMistakes(sourceSessionId: Long?) {
         if (sourceSessionId == null) return
+        if (uiState.workOnMistakeRepetitions == 0) {
+            lastCompletedSessionId = null
+            isWorkingOnMistakes = false
+            updateState {
+                copy(
+                    practiceQuestionOverride = null,
+                    workOnMistakesAvailable = false,
+                    recognitionStatus = "Work on mistakes is disabled because its multiplier is 0.",
+                )
+            }
+            return
+        }
         val questions = runCatching { workOnMistakeQuestions(sourceSessionId) }
             .onFailure { error ->
                 updateState { copy(recognitionStatus = "Could not load work-on-mistakes questions: ${error.message}") }
@@ -1110,13 +1119,26 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 practiceQuestionOverride = questions,
                 workOnMistakesAvailable = false,
                 currentIndex = 0,
+                isPaused = false,
                 firstTryRating = FirstTryRating(),
                 reveal = null,
                 feedback = "Work on mistakes: each question with errors is repeated ${uiState.workOnMistakeRepetitions} times.",
                 recognitionStatus = "",
             )
         }
-        requestMicrophoneAndStart()
+        val progressAnnouncement = recordHistoryChange {
+            val answeredQuestionCount = practiceDatabase.countAnsweredQuestions(sourceSessionId)
+            val uniqueMistakeCount = practiceDatabase.countMistakenQuestions(sourceSessionId)
+            "За эту сессию отвечено вопросов: $answeredQuestionCount. " +
+                "Из них с ошибками: $uniqueMistakeCount. Начинаем работу над ошибками."
+        }
+        if (progressAnnouncement != null) {
+            speak(progressAnnouncement, uiState.selectedPrimaryRecognitionLanguage) {
+                requestMicrophoneAndStart()
+            }
+        } else {
+            requestMicrophoneAndStart()
+        }
     }
 
     private fun workOnMistakeQuestions(sessionId: Long): List<Phrase> {
@@ -1175,6 +1197,36 @@ class MainActivity : androidx.activity.ComponentActivity() {
         return false
     }
 
+    private fun startWorkOnMistakesAtTransition(): Boolean {
+        if (uiState.workOnMistakeRepetitions == 0 || isWorkingOnMistakes) return false
+        val sessionId = currentSessionId ?: return false
+        val uniqueMistakeCount = recordHistoryChange {
+            practiceDatabase.countMistakenQuestions(sessionId)
+        } ?: return false
+        if (!shouldStartWorkOnMistakes(
+                isWorkingOnMistakes = false,
+                uniqueMistakeCount = uniqueMistakeCount,
+                threshold = uiState.workOnMistakeThreshold,
+                repetitions = uiState.workOnMistakeRepetitions,
+            )
+        ) {
+            return false
+        }
+        val sourceSessionId = finishHistorySession() ?: return false
+        currentSessionQuestionId = null
+        updateState {
+            copy(
+                isActive = false,
+                isPaused = false,
+                currentIndex = 0,
+                reveal = null,
+                recognitionStatus = "",
+            )
+        }
+        startWorkOnMistakes(sourceSessionId)
+        return true
+    }
+
     private fun beginPrompt() {
         if (uiState.activeQuestions.any { it.questionId == null }) {
             runCatching { practiceDatabase.replaceActiveQuestions(uiState.activeQuestions) }
@@ -1210,6 +1262,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         updateState {
             copy(
                 isActive = true,
+                isPaused = false,
                 reveal = null,
                 feedback = "Say the ${Locale(phrase.answerLanguageCode.lowercase(Locale.US)).getDisplayLanguage(Locale.ENGLISH)} translation. Repeat, skip, navigate, rating, and clear rating voice commands are available.",
                 recognitionStatus = "Listen to the source phrase...",
@@ -1220,7 +1273,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun startListening(language: String) {
-        if (!uiState.isActive || !uiState.microphoneEnabled) return
+        if (!uiState.isActive) return
         offlineRecognitionBlockReason(language)?.let { reason ->
             updateState { copy(recognitionStatus = reason) }
             return
@@ -1236,21 +1289,10 @@ class MainActivity : androidx.activity.ComponentActivity() {
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 20)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(
-                RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
-                RECOGNITION_POSSIBLY_COMPLETE_SILENCE_MILLIS,
-            )
-
-            if (uiState.segmentedRecognitionEnabled) {
-                putExtra(
-                    RecognizerIntent.EXTRA_SEGMENTED_SESSION,
-                    RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
-                )
-            }
-
-            putExtra(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
-                RECOGNITION_COMPLETE_SILENCE_MILLIS,
+                recognitionCompleteSilenceMillis(uiState.recognitionCompleteSilenceHalfSeconds),
             )
+            putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, uiState.segmentedRecognitionEnabled)
         }
         try {
             val attemptId = ++recognitionAttemptId
@@ -1259,38 +1301,15 @@ class MainActivity : androidx.activity.ComponentActivity() {
             awaitingRecognitionResult = false
             updateState { copy(recognitionStatus = "Starting speech recognition...") }
             speechRecognizer?.startListening(intent)
-            recognitionStartTimeout?.let(mainHandler::removeCallbacks)
-            recognitionStartTimeout = Runnable {
-                if (attemptId != recognitionAttemptId || !isListening || !uiState.isActive) return@Runnable
-                recognitionAttemptId++
-                recognitionStartTimeout = null
-                isListening = false
-                speechRecognizer?.cancel()
-                if (uiState.offlineRecognitionEnabled) {
-                    updateState {
-                        copy(
-                            recognitionStatus = "The on-device speech service did not respond. Check the installed speech pack or turn off Offline recognition.",
-                        )
-                    }
-                } else {
-                    updateState { copy(recognitionStatus = "Speech service did not respond. Restarting recognition...") }
-                    recreateSpeechRecognizer()
-                    listenAgain(delayMillis = 1_000)
-                }
-            }.also { mainHandler.postDelayed(it, RECOGNITION_START_TIMEOUT_MILLIS) }
         } catch (error: RuntimeException) {
             isListening = false
-            updateState { copy(recognitionStatus = "Could not start the microphone. Restarting speech recognition...") }
-            recreateSpeechRecognizer()
-            listenAgain(delayMillis = 1_000)
+            reportRecognitionFailure("Could not start speech recognition: ${error.message ?: "service error"}.")
         }
     }
 
     private fun createRecognitionListener(attemptId: Long) = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
             if (attemptId != recognitionAttemptId) return
-            recognitionStartTimeout?.let(mainHandler::removeCallbacks)
-            recognitionStartTimeout = null
             isListening = true
             updateState { copy(recognitionStatus = "Listening for the English translation...") }
         }
@@ -1306,7 +1325,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
             isListening = false
             awaitingRecognitionResult = true
             if (uiState.isActive) updateState { copy(recognitionStatus = "Processing the translation...") }
-            scheduleRecognitionResultTimeout(attemptId)
         }
 
         override fun onError(error: Int) {
@@ -1314,36 +1332,25 @@ class MainActivity : androidx.activity.ComponentActivity() {
             isListening = false
             awaitingRecognitionResult = false
             if (!uiState.isActive) return
-            when (error) {
-                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                    retryAfterUnrecognizedSpeech()
-                }
+            val message = when (error) {
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                    "Speech was not recognized. Press Resume to try this question again."
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
-                    updateState { copy(recognitionStatus = "Allow microphone access for this app in Android settings.") }
-                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> {
+                    "Microphone permission is missing. Grant permission and press Resume."
+                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
                     if (uiState.offlineRecognitionEnabled) {
-                        updateState {
-                            copy(recognitionStatus = "The on-device recognizer reported a network error. No online recognition was used.")
-                        }
+                        "The on-device recognizer reported a network error. No online recognition was used."
                     } else {
-                        updateState { copy(recognitionStatus = "No connection to the speech recognition service. Retrying...") }
-                        listenAgain(delayMillis = 2_000)
+                        "Speech recognition network error (code $error). Check the connection and press Resume."
                     }
-                }
                 SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
-                    updateState {
-                        copy(recognitionStatus = "The service does not support ${uiState.currentAnswerRecognitionLanguage}. Choose another recognition language or install its speech pack in Android settings.")
-                    }
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
-                    updateState { copy(recognitionStatus = "Speech service is busy. Retrying...") }
-                    listenAgain(delayMillis = 500)
-                }
-                else -> {
-                    updateState { copy(recognitionStatus = "Speech recognition stopped (error $error). Restarting the microphone...") }
-                    recreateSpeechRecognizer()
-                    listenAgain(delayMillis = 1_000)
-                }
+                    "The service does not support ${uiState.currentAnswerRecognitionLanguage}. Choose another recognition language or install its speech pack."
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
+                    "Speech service is busy (error $error). Press Resume to try again."
+                else ->
+                    "Speech recognition failed (error $error). Press Resume to try again."
             }
+            reportRecognitionFailure(message)
         }
 
         override fun onResults(results: Bundle?) {
@@ -1379,23 +1386,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 .orEmpty()
         }
 
-        /*
-        private val recognizedSegments = mutableListOf<String>()
-
-        override fun onSegmentResults(segmentResults: Bundle) {
-            val alternatives = segmentResults
-                .getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-
-            Log.d("SpeechVG", "onSegmentResults: $alternatives")
-
-            alternatives?.forEachIndexed { index, text ->
-                Log.d("SpeechVG", "Сегмент, вариант $index: $text")
-            }
-
-            alternatives?.firstOrNull()?.let { recognizedSegments.add(it) }
-        }
-        */
-
         private val recognizedSegments = mutableListOf<ArrayList<String>>()
         private var latestPartialResults = emptyList<String>()
 
@@ -1426,47 +1416,36 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
             recognizedSegments.clear()
         }
-/*
-        override fun onEndOfSegmentedSession() {
-            Log.d("SpeechVG", "Итог: ${recognizedSegments.joinToString("::")}")
-            handleRecognition(recognizedSegments)
-            recognizedSegments.clear()
-        }
-*/
-
         override fun onEvent(eventType: Int, params: Bundle?) = Unit
     }
 
     private fun finishRecognitionAttempt(attemptId: Long): Boolean {
         if (attemptId != recognitionAttemptId) return false
         recognitionAttemptId++
-        recognitionStartTimeout?.let(mainHandler::removeCallbacks)
-        recognitionStartTimeout = null
-        recognitionResultTimeout?.let(mainHandler::removeCallbacks)
-        recognitionResultTimeout = null
         return true
     }
 
-    private fun scheduleRecognitionResultTimeout(attemptId: Long) {
-        recognitionResultTimeout?.let(mainHandler::removeCallbacks)
-        recognitionResultTimeout = Runnable {
-            if (attemptId != recognitionAttemptId || !awaitingRecognitionResult || !uiState.isActive) return@Runnable
-            finishRecognitionAttempt(attemptId)
-            awaitingRecognitionResult = false
-            isListening = false
-            speechRecognizer?.cancel()
-            recreateSpeechRecognizer()
-            updateState {
-                copy(recognitionStatus = "Speech service returned no result. Restarting listening...")
-            }
-            listenAgain(delayMillis = 500)
-        }.also { mainHandler.postDelayed(it, RECOGNITION_RESULT_TIMEOUT_MILLIS) }
+    private fun reportRecognitionFailure(message: String) {
+        recognitionAttemptId++
+        isListening = false
+        awaitingRecognitionResult = false
+        speechRecognizer?.destroy()
+        speechRecognizer = null
+        speechRecognizerIsOnDevice = null
+        stopPracticeService()
+        updateState {
+            copy(
+                isActive = false,
+                isPaused = true,
+                recognitionStatus = message,
+            )
+        }
     }
 
     private fun handleRecognition(alternatives: List<String>, alternativesArray: List<ArrayList<String>>) {
         if (!uiState.isActive) return
         if (alternatives.isEmpty()) {
-            retryAfterUnrecognizedSpeech()
+            reportRecognitionFailure("Speech service returned no transcription. Press Resume to try again.")
             return
         }
         val languageCode = uiState.studyLanguageCode
@@ -1515,6 +1494,11 @@ class MainActivity : androidx.activity.ComponentActivity() {
             }
 
             is PhraseNavigationCommand.NextPhrases -> {
+                val nextIndex = uiState.currentIndex + navigationCommand.count
+                if (nextIndex > uiState.currentIndex &&
+                    nextIndex < uiState.activeQuestions.size &&
+                    startWorkOnMistakesAtTransition()
+                ) return
                 updateState {
                     copy(
                         currentIndex = (currentIndex + navigationCommand.count).coerceAtLeast(0),
@@ -1526,7 +1510,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
             }
             null -> Unit
         }
-        checkAnswerAfterDelay(alternativesArray)
+        checkAnswer(alternativesArray)
     }
 
     private fun skip10_Questions() {
@@ -1549,7 +1533,9 @@ class MainActivity : androidx.activity.ComponentActivity() {
         if (isComplete) {
             if (!finishPracticeRound()) speakStudyLanguage("Practice complete.", ::stopPracticeService)
         } else {
-            speakStudyLanguage("Skipping question.") { beginPrompt() }
+            if (!startWorkOnMistakesAtTransition()) {
+                speakStudyLanguage("Skipping question.") { beginPrompt() }
+            }
         }
     }
     private fun skipQuestion() {
@@ -1572,7 +1558,9 @@ class MainActivity : androidx.activity.ComponentActivity() {
         if (isComplete) {
             if (!finishPracticeRound()) speakStudyLanguage("Practice complete.", ::stopPracticeService)
         } else {
-            speakStudyLanguage("Skipping question.") { beginPrompt() }
+            if (!startWorkOnMistakesAtTransition()) {
+                speakStudyLanguage("Skipping question.") { beginPrompt() }
+            }
         }
     }
 
@@ -1591,28 +1579,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 "No offline speech pack for $language is installed. Download it in Android language or speech settings, or turn off Offline recognition."
             else -> null
         }
-    }
-
-    private fun retryAfterUnrecognizedSpeech() {
-        updateState { copy(recognitionStatus = "Speech not recognized. Listening again...") }
-        listenAgain()
-    }
-
-    private fun checkAnswerAfterDelay(alternativesArray: List<ArrayList<String>>) {
-        val delayMillis = answerCheckDelayMillis(uiState.answerCheckDelayHalfSeconds)
-        if (delayMillis == 0L) {
-            checkAnswer(alternativesArray)
-            return
-        }
-
-        val phraseIndex = uiState.currentIndex
-        updateState { copy(recognitionStatus = "Waiting before checking the translation...") }
-        pendingAnswerCheck = Runnable {
-            pendingAnswerCheck = null
-            if (uiState.isActive && uiState.currentIndex == phraseIndex) {
-                checkAnswer(alternativesArray)
-            }
-        }.also { mainHandler.postDelayed(it, delayMillis) }
     }
 
     private fun reportRating() {
@@ -1728,7 +1694,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
                             uiState.errorIncrement,
                         )
                     }
-                    refreshPhraseQuestionFile(phrase)
                 }
             }
             currentSessionQuestionId = null
@@ -1752,26 +1717,17 @@ class MainActivity : androidx.activity.ComponentActivity() {
                         )
                     }
                     if (!finishPracticeRound()) speakStudyLanguage("Practice complete.", ::stopPracticeService)
-                } else {
+                } else if (!startWorkOnMistakesAtTransition()) {
                     currentSessionQuestionId = null
                     updateState { copy(currentIndex = nextIndex, reveal = null) }
                     beginPrompt()
                 }
             }
         } else {
-            var startWorkOnMistakesAfterReveal = false
             phrase.questionId?.let { questionId ->
                 currentSessionId?.let { sessionId ->
                     currentSessionQuestionId = recordHistoryChange {
                         practiceDatabase.recordWrongAnswer(sessionId, questionId, currentSessionQuestionId)
-                    }
-                    if (!isWorkingOnMistakes) {
-                        val uniqueMistakeCount = recordHistoryChange {
-                            practiceDatabase.countMistakenQuestions(sessionId)
-                        }
-                        startWorkOnMistakesAfterReveal = uniqueMistakeCount?.let {
-                            shouldStartWorkOnMistakes(false, it, uiState.workOnMistakeThreshold)
-                        } == true
                     }
                 }
             }
@@ -1787,14 +1743,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
             val answerLocale = uiState.currentAnswerRecognitionLanguage
             speak(recognized, answerLocale) {
                 speak(phrase.translation, answerLocale) {
-                    if (startWorkOnMistakesAfterReveal) {
-                        val sourceSessionId = finishHistorySession()
-                        currentSessionQuestionId = null
-                        updateState { copy(isActive = false, currentIndex = 0, recognitionStatus = "") }
-                        startWorkOnMistakes(sourceSessionId)
-                    } else {
-                        startListening(uiState.currentAnswerRecognitionLanguage)
-                    }
+                    startListening(uiState.currentAnswerRecognitionLanguage)
                 }
             }
         }
@@ -1815,22 +1764,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
             text
         }
         speak(localizedText, uiState.currentAnswerRecognitionLanguage, onFinished)
-    }
-
-    private fun listenAgain(delayMillis: Long = 250) {
-        pendingRecognitionRestart?.let(mainHandler::removeCallbacks)
-        pendingRecognitionRestart = Runnable {
-            pendingRecognitionRestart = null
-            if (uiState.isActive && !isListening && !awaitingRecognitionResult) {
-                startListening(uiState.currentAnswerRecognitionLanguage)
-            }
-        }.also { mainHandler.postDelayed(it, delayMillis) }
-    }
-
-    private fun recreateSpeechRecognizer() {
-        speechRecognizer?.destroy()
-        speechRecognizer = null
-        ensureSpeechRecognizer()
     }
 
     private fun speak(text: String, language: String, onFinished: (() -> Unit)? = null) {
@@ -1890,15 +1823,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun cancelRecognition() {
-        recognitionStartTimeout?.let(mainHandler::removeCallbacks)
-        recognitionResultTimeout?.let(mainHandler::removeCallbacks)
-        pendingRecognitionRestart?.let(mainHandler::removeCallbacks)
-        pendingAnswerCheck?.let(mainHandler::removeCallbacks)
-        recognitionStartTimeout = null
-        recognitionResultTimeout = null
         finishRecognitionSupportCheck()
-        pendingRecognitionRestart = null
-        pendingAnswerCheck = null
         recognitionAttemptId++
         if (isListening || awaitingRecognitionResult) speechRecognizer?.cancel()
         isListening = false
@@ -1909,7 +1834,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         updateState {
             copy(
                 isActive = false,
-                microphoneEnabled = true,
+                isPaused = false,
                 recognitionStatus = "Practice stopped.",
                 feedback = "Choose Start to begin.",
             )
@@ -2079,24 +2004,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
             }
     }
 
-    private fun refreshPhraseQuestionFile(phrase: Phrase) {
-        val hierarchyId = phrase.hierarchyId ?: return
-        val assetPath = phrase.assetPath
-        if (assetPath.isBlank()) return
-        runCatching { practiceDatabase.loadQuestionsForHierarchy(hierarchyId) }
-            .onSuccess { questions ->
-                updateState {
-                    copy(
-                        assetQuestions = assetQuestions +
-                            (assetPath to questions.map { it.copy(assetPath = assetPath) }),
-                    )
-                }
-            }
-            .onFailure { error ->
-                updateState { copy(dictionaryStatus = "Could not refresh question statistics: ${error.message}") }
-            }
-    }
-
     private fun <T> recordHistoryChange(action: () -> T): T? {
         try {
             return action()
@@ -2115,13 +2022,23 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
     private fun updateState(update: PracticeUiState.() -> PracticeUiState) {
         runOnUiThread {
+            val previousState = uiState
             val updatedState = uiState.update()
-            if (updatedState.currentIndex != uiState.currentIndex) {
+            val selectedQuestionsChanged =
+                updatedState.assetQuestions !== previousState.assetQuestions ||
+                    updatedState.assetHierarchy !== previousState.assetHierarchy ||
+                    updatedState.directionReversedByAssetPath !== previousState.directionReversedByAssetPath
+            val stateWithQuestions = if (selectedQuestionsChanged) {
+                updatedState.copy(selectedAssetQuestions = updatedState.buildSelectedAssetQuestions())
+            } else {
+                updatedState
+            }
+            if (stateWithQuestions.currentIndex != previousState.currentIndex) {
                 getPreferences(MODE_PRIVATE).edit()
-                    .putInt(CURRENT_INDEX_KEY, updatedState.currentIndex)
+                    .putInt(CURRENT_INDEX_KEY, stateWithQuestions.currentIndex)
                     .apply()
             }
-            uiState = updatedState
+            uiState = stateWithQuestions
         }
     }
 
@@ -2139,9 +2056,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     companion object {
-        private const val RECOGNITION_START_TIMEOUT_MILLIS = 15_000L
-        private const val RECOGNITION_SUPPORT_TIMEOUT_MILLIS = 10_000L
-        private const val RECOGNITION_RESULT_TIMEOUT_MILLIS = 35_000L
         private const val PHRASES_KEY = "voicePractice.phrases"
         private const val CURRENT_INDEX_KEY = "voicePractice.currentIndex"
         private const val FIRST_TRY_ATTEMPTED_KEY = "voicePractice.firstTryRating.attempted"
@@ -2156,7 +2070,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
         private const val STUDY_VOICE_KEY_PREFIX = "voicePractice.studyVoice"
         private const val OFFLINE_RECOGNITION_KEY = "voicePractice.offlineRecognition"
         private const val SEGMENTED_RECOGNITION_KEY = "voicePractice.segmentedRecognition"
-        private const val ANSWER_CHECK_DELAY_KEY = "voicePractice.answerCheckDelayHalfSeconds"
+        private const val RECOGNITION_COMPLETE_SILENCE_KEY = "voicePractice.recognitionCompleteSilenceHalfSeconds"
+        private const val LEGACY_RECOGNITION_SILENCE_KEY = "voicePractice.answerCheckDelayHalfSeconds"
         private const val ERROR_INCREMENT_KEY = "voicePractice.errorIncrement"
         private const val WORK_ON_MISTAKES_REPETITIONS_KEY = "voicePractice.workOnMistakesRepetitions"
         private const val WORK_ON_MISTAKES_THRESHOLD_KEY = "voicePractice.workOnMistakesThreshold"
@@ -2169,7 +2084,7 @@ private fun VoicePracticeScreen(
     state: PracticeUiState,
     onHierarchyChanged: (List<HierarchyNode>) -> Unit,
     onStartPractice: () -> Unit,
-    onMicrophoneToggle: () -> Unit,
+    onResetPractice: () -> Unit,
     onImport: () -> Unit,
     onSavePhrases: (String) -> Unit,
     onChooseRussianVoice: (String) -> Unit,
@@ -2178,7 +2093,7 @@ private fun VoicePracticeScreen(
     onChooseStudyRecognitionLanguage: (String, String) -> Unit,
     onOfflineRecognitionChange: (Boolean) -> Unit,
     onSegmentedRecognitionChange: (Boolean) -> Unit,
-    onAnswerCheckDelayChange: (Int) -> Unit,
+    onRecognitionSilenceChange: (Int) -> Unit,
     onMistakeRepetitionsChange: (Int) -> Unit,
     onMistakeThresholdChange: (Int) -> Unit,
     onOpenHistory: () -> Unit,
@@ -2274,11 +2189,11 @@ private fun VoicePracticeScreen(
             }
             Text(
                 text = when {
-                    !state.isActive -> state.currentQuestionDirection.uppercase(Locale.US)
-                    state.microphoneEnabled -> "MICROPHONE ON"
-                    else -> "MICROPHONE OFF"
+                    state.isActive -> "PRACTICE"
+                    state.isPaused -> "PAUSED"
+                    else -> state.currentQuestionDirection.uppercase(Locale.US)
                 },
-                color = if (state.isActive && state.microphoneEnabled) GreenDark else Muted,
+                color = if (state.isActive) GreenDark else Muted,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
             )
@@ -2388,7 +2303,7 @@ private fun VoicePracticeScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Segmented recognition", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                             Text(
-                                "Request speech results in segments when the recognition service supports it.",
+                                "Request segmented results when supported. Off by default for more reliable complete phrases.",
                                 color = Muted,
                                 fontSize = 11.sp,
                                 lineHeight = 16.sp,
@@ -2412,31 +2327,8 @@ private fun VoicePracticeScreen(
                 ) {
                     Kicker("PRACTICE")
                     Text("Answer checking", color = Ink, fontSize = 22.sp, fontFamily = FontFamily.Serif)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("Delay before checking", color = Ink, fontSize = 13.sp)
-                        Text(
-                            text = String.format(
-                                Locale.US,
-                                "%.1f sec",
-                                state.answerCheckDelayHalfSeconds / 2f,
-                            ),
-                            color = GreenDark,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                    Slider(
-                        value = state.answerCheckDelayHalfSeconds.toFloat(),
-                        onValueChange = { onAnswerCheckDelayChange(it.roundToInt()) },
-                        valueRange = 0f..MAX_ANSWER_CHECK_DELAY_HALF_SECONDS.toFloat(),
-                        steps = MAX_ANSWER_CHECK_DELAY_HALF_SECONDS - 1,
-                    )
                     Text(
-                        "Choose 0–5 seconds in 0.5-second steps. The setting is saved on this device.",
+                        "Answers are checked as soon as the speech service returns its final result. Adjust how long it waits for silence before finalizing speech.",
                         color = Muted,
                         fontSize = 11.sp,
                         lineHeight = 16.sp,
@@ -2446,7 +2338,31 @@ private fun VoicePracticeScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("Mistake repetitions per round", color = Ink, fontSize = 13.sp)
+                        Text("Speech completion silence", color = Ink, fontSize = 13.sp)
+                        Text(
+                            String.format(Locale.US, "%.1f sec", state.recognitionCompleteSilenceHalfSeconds / 2f),
+                            color = GreenDark,
+                            fontSize = 13.sp,
+                        )
+                    }
+                    Slider(
+                        value = state.recognitionCompleteSilenceHalfSeconds.toFloat(),
+                        onValueChange = { onRecognitionSilenceChange(it.roundToInt()) },
+                        valueRange = 0f..MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS.toFloat(),
+                        steps = MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS - 1,
+                    )
+                    Text(
+                        "Passed to Android as the complete-silence length (0–5 sec, 0.5-sec steps).",
+                        color = Muted,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Work-on-mistakes multiplier", color = Ink, fontSize = 13.sp)
                         Text(state.workOnMistakeRepetitions.toString(), color = GreenDark, fontSize = 13.sp)
                     }
                     Slider(
@@ -2456,7 +2372,7 @@ private fun VoicePracticeScreen(
                         steps = MAX_ERROR_INCREMENT - 1,
                     )
                     Text(
-                        "Each question answered with at least one error appears this many times in each work-on-mistakes round.",
+                        "Each question with errors appears this many times per round. Set to 0 to disable work on mistakes.",
                         color = Muted,
                         fontSize = 11.sp,
                         lineHeight = 16.sp,
@@ -2476,7 +2392,7 @@ private fun VoicePracticeScreen(
                         steps = MAX_MISTAKE_QUESTION_THRESHOLD - 2,
                     )
                     Text(
-                        "In the first practice iteration, switch when this many different questions have been answered incorrectly. Later work-on-mistakes rounds ignore this threshold and continue until no mistakes remain.",
+                        "In the first practice iteration, switch when moving to the next question after this many different questions have been answered incorrectly. You can retry the current question first. Later work-on-mistakes rounds ignore this threshold and continue until no mistakes remain.",
                         color = Muted,
                         fontSize = 11.sp,
                         lineHeight = 16.sp,
@@ -2626,7 +2542,7 @@ private fun VoicePracticeScreen(
                     ) {
                         Button(
                             onClick = onStartPractice,
-                            enabled = state.activeQuestions.isNotEmpty() || state.workOnMistakesAvailable,
+                            enabled = state.activeQuestions.isNotEmpty() || state.workOnMistakesAvailable || state.isPaused,
                             modifier = Modifier.weight(1f).height(50.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = if (state.isActive) GreenDark else Green,
@@ -2635,7 +2551,8 @@ private fun VoicePracticeScreen(
                         ) {
                             Text(
                                 when {
-                                    state.isActive -> "Reset"
+                                    state.isActive -> "Pause"
+                                    state.isPaused -> "Resume"
                                     state.workOnMistakesAvailable -> "Work on mistakes"
                                     else -> "Start"
                                 },
@@ -2643,17 +2560,17 @@ private fun VoicePracticeScreen(
                             )
                         }
                         Button(
-                            onClick = onMicrophoneToggle,
-                            enabled = state.isActive,
+                            onClick = onResetPractice,
+                            enabled = state.isActive || state.isPaused,
                             modifier = Modifier.weight(1f).height(50.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (state.isActive) Green else Color(0xFFE7E9E5),
-                                contentColor = if (state.isActive) Color.White else Muted,
+                                containerColor = if (state.isActive || state.isPaused) GreenDark else Color(0xFFE7E9E5),
+                                contentColor = if (state.isActive || state.isPaused) Color.White else Muted,
                             ),
                             shape = RoundedCornerShape(12.dp),
                         ) {
                             Text(
-                                if (state.microphoneEnabled) "Turn mic off" else "Turn mic on",
+                                "Reset",
                                 fontWeight = FontWeight.SemiBold,
                             )
                         }
@@ -3339,8 +3256,9 @@ private fun HistoryCell(text: String, width: androidx.compose.ui.unit.Dp, header
 private fun formatHistoryDate(timestamp: Long, pattern: String): String =
     SimpleDateFormat(pattern, Locale.getDefault()).format(Date(timestamp))
 
-internal fun answerCheckDelayMillis(halfSecondSteps: Int): Long =
-    halfSecondSteps.coerceIn(0, MAX_ANSWER_CHECK_DELAY_HALF_SECONDS) * ANSWER_CHECK_DELAY_STEP_MILLIS
+internal fun recognitionCompleteSilenceMillis(halfSecondSteps: Int): Long =
+    halfSecondSteps.coerceIn(0, MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS) *
+        RECOGNITION_COMPLETE_SILENCE_STEP_MILLIS
 
 @Composable
 private fun Kicker(text: String) {

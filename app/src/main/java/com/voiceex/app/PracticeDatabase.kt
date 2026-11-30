@@ -494,6 +494,15 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
             cursor.getInt(0)
         }
 
+    fun countAnsweredQuestions(sessionId: Long): Int =
+        readableDatabase.rawQuery(
+            "SELECT COUNT(DISTINCT QUESTION_ID) FROM SESSION_QUESTIONS WHERE SESSION_ID = ?",
+            arrayOf(sessionId.toString()),
+        ).use { cursor ->
+            check(cursor.moveToFirst()) { "Could not count answered questions for session $sessionId." }
+            cursor.getInt(0)
+        }
+
     fun loadWorkOnMistakes(sessionId: Long, repetitions: Int): List<Phrase> {
         if (repetitions <= 0) return emptyList()
         val questions = mutableListOf<Phrase>()

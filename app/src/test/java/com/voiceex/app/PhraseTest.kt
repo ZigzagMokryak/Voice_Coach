@@ -206,6 +206,7 @@ class PhraseTest {
         assertFalse(shouldStartWorkOnMistakes(false, 1, 2))
         assertTrue(shouldStartWorkOnMistakes(false, 2, 2))
         assertFalse(shouldStartWorkOnMistakes(true, 100, 1))
+        assertFalse(shouldStartWorkOnMistakes(false, 100, 1, repetitions = 0))
     }
 
     @Test
@@ -384,13 +385,13 @@ class PhraseTest {
     }
 
     @Test
-    fun answerCheckDelayUsesHalfSecondStepsWithinRange() {
-        assertEquals(0L, answerCheckDelayMillis(0))
-        assertEquals(500L, answerCheckDelayMillis(1))
-        assertEquals(2_500L, answerCheckDelayMillis(5))
-        assertEquals(5_000L, answerCheckDelayMillis(10))
-        assertEquals(0L, answerCheckDelayMillis(-1))
-        assertEquals(5_000L, answerCheckDelayMillis(11))
+    fun recognitionSilenceSliderMapsToRecognizerMilliseconds() {
+        assertEquals(0L, recognitionCompleteSilenceMillis(0))
+        assertEquals(500L, recognitionCompleteSilenceMillis(1))
+        assertEquals(2_500L, recognitionCompleteSilenceMillis(5))
+        assertEquals(5_000L, recognitionCompleteSilenceMillis(10))
+        assertEquals(0L, recognitionCompleteSilenceMillis(-1))
+        assertEquals(5_000L, recognitionCompleteSilenceMillis(11))
     }
 
     @Test
