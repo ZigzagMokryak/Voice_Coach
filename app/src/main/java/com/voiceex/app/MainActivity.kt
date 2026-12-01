@@ -146,6 +146,9 @@ private data class LoadedAssetDictionaries(
     val loadStatus: String,
 )
 
+@Volatile
+private var inMemoryLoadedAssetDictionaries: LoadedAssetDictionaries? = null
+
 private data class PracticeUiState(
     val sourceText: String = "",
     val phrases: List<Phrase> = emptyList(),
@@ -875,7 +878,12 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun loadAssetDictionaries() {
-        val loaded = loadAssetDictionariesFromAssets(uiState.recognitionLanguages)
+        val loaded = inMemoryLoadedAssetDictionaries ?: run {
+            loadAssetDictionariesFromAssets(uiState.recognitionLanguages)
+        }
+        if (inMemoryLoadedAssetDictionaries != null) {
+            Log.i("SpeechVG_Assets", "Restored dictionaries from the in-memory cache.")
+        }
         practiceDatabase.createIndexesAfterDictionaryImport()
         updateState {
             copy(
@@ -1508,27 +1516,17 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
 
         override fun onResults(results: Bundle?) {
+            if (uiState.segmentedRecognitionEnabled) {
+                Log.d("SpeechRecognition", "Ignoring onResults for segmented recognition.")
+                return
+            }
             if (!finishRecognitionAttempt(attemptId)) return
             Log.d("SpeechRecognition", "onResults: attempt=$attemptId")
             isListening = false
             awaitingRecognitionResult = false
-            val finalAlternatives = results
-                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                .orEmpty()
-            val segmentAlternatives = recognizedSegments.toList()
-            val (alternatives, alternativesArray) = when {
-                finalAlternatives.isNotEmpty() ->
-                    finalAlternatives to listOf(ArrayList(finalAlternatives))
-                segmentAlternatives.isNotEmpty() -> {
-                    val joinedSegments = segmentAlternatives.mapNotNull { it.firstOrNull() }.joinToString(" ")
-                    listOf(joinedSegments) to segmentAlternatives
-                }
-                latestPartialResults.isNotEmpty() ->
-                    latestPartialResults to listOf(ArrayList(latestPartialResults))
-                else -> emptyList<String>() to emptyList()
-            }
-            handleRecognition(alternatives, alternativesArray)
-            recognizedSegments.clear()
+            val finalAlternatives =
+                results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf()
+            handleRecognition(listOf(finalAlternatives))
             latestPartialResults = emptyList()
         }
 
@@ -1545,29 +1543,23 @@ class MainActivity : androidx.activity.ComponentActivity() {
         private var latestPartialResults = emptyList<String>()
 
         override fun onSegmentResults(segmentResults: Bundle) {
+            if (attemptId != recognitionAttemptId || !uiState.segmentedRecognitionEnabled) return
             val alternatives =
                 segmentResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
 
             Log.d("SpeechVG", "onSegmentResults: $alternatives")
 
-            alternatives?.let { recognizedSegments.add(ArrayList(it)) }
+            alternatives?.let { recognizedSegments.add(it) }
         }
 
         override fun onEndOfSegmentedSession() {
+            if (!uiState.segmentedRecognitionEnabled) return
             if (!finishRecognitionAttempt(attemptId)) return
             isListening = false
             awaitingRecognitionResult = false
-            val recognizedResult = mutableListOf<String>()
 
             Log.d("SpeechVG", "Итог: $recognizedSegments")
-
-            recognizedSegments.forEach { segmentAlternatives ->
-                Log.d("SpeechVG", "Итог: onSegmentResults: $segmentAlternatives")
-                segmentAlternatives.firstOrNull()?.let { recognizedResult.add(it) }
-
-            }
-
-            handleRecognition(recognizedResult, recognizedSegments)
+            handleRecognition(recognizedSegments)
 
             recognizedSegments.clear()
         }
@@ -1597,39 +1589,39 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
     }
 
-    private fun handleRecognition(alternatives: List<String>, alternativesArray: List<ArrayList<String>>) {
+    private fun handleRecognition(alternativesArray: List<ArrayList<String>>) {
         if (!uiState.isActive) return
-        if (alternatives.isEmpty()) {
+        if (alternativesArray.isEmpty() || alternativesArray.all { it.isEmpty() }) {
             reportRecognitionFailure("Speech service returned no transcription. Press Resume to try again.")
             return
         }
         val languageCode = uiState.studyLanguageCode
-        if (alternatives.any { isStartPhrasesCommand(it, languageCode) } ||
-            alternatives.any { isStartWordsCommand(it, languageCode) }
+        if (alternativesArray.any { segment -> segment.any { isStartPhrasesCommand(it, languageCode) } } ||
+            alternativesArray.any { segment -> segment.any { isStartWordsCommand(it, languageCode) } }
         ) {
             requestMicrophoneAndStart()
             return
         }
-        if (alternatives.any { isRepeatCommand(it, languageCode) }) {
+        if (alternativesArray.any { segment -> segment.any { isRepeatCommand(it, languageCode) } }) {
             beginPrompt()
             return
         }
-        if (alternatives.any { isSkipCommand(it, languageCode) }) {
+        if (alternativesArray.any { segment -> segment.any { isSkipCommand(it, languageCode) } }) {
             skipQuestion()
             return
         }
 
-        if (alternatives.any { isClearRatingCommand(it, languageCode) }) {
+        if (alternativesArray.any { segment -> segment.any { isClearRatingCommand(it, languageCode) } }) {
             clearRating()
             return
         }
-        if (alternatives.any { isRatingCommand(it, languageCode) }) {
+        if (alternativesArray.any { segment -> segment.any { isRatingCommand(it, languageCode) } }) {
             reportRating()
             return
         }
-        val navigationCommand = alternatives.firstNotNullOfOrNull {
-            parsePhraseNavigationCommand(it, languageCode)
-        }
+        val navigationCommand = alternativesArray.asSequence()
+            .flatMap { it.asSequence() }
+            .firstNotNullOfOrNull { parsePhraseNavigationCommand(it, languageCode) }
         if (navigationCommand != null) currentSessionQuestionId = null
         when (navigationCommand) {
             PhraseNavigationCommand.FirstPhrase -> {
@@ -1778,9 +1770,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         recognizedError: StringBuilder,
     ): Boolean {
         var recognizedSegment = StringBuilder("")
-        alternativesOneSegmentArray.sortByDescending { it.length }
-
-        val matched = alternativesOneSegmentArray.any { value ->
+        val matched = alternativesOneSegmentArray.sortedByDescending { it.length }.any { value ->
             val punctuation = "[\\p{P}&&[^'’‘ʼ＇`]]"
             val regex = Regex(
                 "^${punctuation}*(${normalizeApostrophes(value).map { Regex.escape(it.toString()) }
@@ -2195,6 +2185,18 @@ class MainActivity : androidx.activity.ComponentActivity() {
                     .apply()
             }
             uiState = stateWithQuestions
+            if (stateWithQuestions.dictionariesReady) {
+                inMemoryLoadedAssetDictionaries = LoadedAssetDictionaries(
+                    hierarchy = stateWithQuestions.assetHierarchy,
+                    studyRecognitionLanguages = stateWithQuestions.selectedStudyRecognitionLanguages,
+                    directions = stateWithQuestions.directionReversedByAssetPath,
+                    assetQuestions = stateWithQuestions.assetQuestions,
+                    phraseQuestions = stateWithQuestions.phrases,
+                    wordQuestions = stateWithQuestions.wordQuestions,
+                    sourceText = stateWithQuestions.sourceText,
+                    loadStatus = stateWithQuestions.loadStatus,
+                )
+            }
         }
     }
 
