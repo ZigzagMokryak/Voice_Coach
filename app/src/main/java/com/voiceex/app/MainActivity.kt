@@ -49,12 +49,14 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.ui.window.Dialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -73,6 +75,7 @@ import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -2233,6 +2236,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun VoicePracticeScreen(
     state: PracticeUiState,
@@ -2544,6 +2548,21 @@ private fun VoicePracticeScreen(
                         onValueChange = { onMistakeThresholdChange(it.roundToInt()) },
                         valueRange = 1f..MAX_MISTAKE_QUESTION_THRESHOLD.toFloat(),
                         steps = MAX_MISTAKE_QUESTION_THRESHOLD - 2,
+                        track = { sliderState ->
+                            SliderDefaults.Track(
+                                sliderState = sliderState,
+                                drawTick = { offset, color ->
+                                    val fraction = offset.x / size.width
+                                    val logicalFraction =
+                                        if (layoutDirection == LayoutDirection.Ltr) fraction else 1f - fraction
+                                    val tickValue =
+                                        (1f + logicalFraction * (MAX_MISTAKE_QUESTION_THRESHOLD - 1)).roundToInt()
+                                    if (tickValue % 10 == 0) {
+                                        drawCircle(color, radius = 2.dp.toPx(), center = offset)
+                                    }
+                                },
+                            )
+                        },
                     )
                     Text(
                         "In the first practice iteration, switch when moving to the next question after this many different questions have been answered incorrectly. You can retry the current question first. Later work-on-mistakes rounds ignore this threshold and continue until no mistakes remain.",
