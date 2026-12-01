@@ -550,7 +550,7 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
             val errorAdjustment = errorCountAdjustmentForCorrectAnswer(firstTry, isWorkingOnMistakes)
             if (errorAdjustment != 0) {
                 db.execSQL(
-                    "UPDATE QUESTIONS SET ERROR_COUNT = MAX(0, ERROR_COUNT + ?) WHERE ID = ?",
+                    "UPDATE QUESTIONS SET ERROR_COUNT = ERROR_COUNT + ? WHERE ID = ?",
                     arrayOf<Any>(errorAdjustment, questionId),
                 )
             }
