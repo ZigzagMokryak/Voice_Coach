@@ -23,6 +23,7 @@ import android.speech.tts.UtteranceProgressListener
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -90,7 +91,9 @@ import java.util.UUID
 import kotlin.math.roundToInt
 import android.util.Log
 import androidx.compose.foundation.text.selection.SelectionContainer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -220,6 +223,7 @@ private data class PracticeUiState(
 
 class MainActivity : androidx.activity.ComponentActivity() {
     private var uiState by mutableStateOf(PracticeUiState())
+    private var dictionaryLoadError by mutableStateOf<String?>(null)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var speechRecognizer: SpeechRecognizer? = null
     private var speechRecognizerIsOnDevice: Boolean? = null
@@ -238,6 +242,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private var lastCompletedSessionId: Long? = null
     private var currentSessionQuestionId: Long? = null
     private var isWorkingOnMistakes = false
+    private var dictionaryLoadJob: Job? = null
 
     private val microphonePermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -278,7 +283,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         practiceDatabase = PracticeDatabase(this)
-        practiceDatabase.finishOpenSessions()
         getPreferences(MODE_PRIVATE).edit()
             .remove(FIRST_TRY_ATTEMPTED_KEY)
             .remove(FIRST_TRY_CORRECT_KEY)
@@ -290,14 +294,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
         loadSavedOfflineRecognition()
         loadSavedSegmentedRecognition()
         loadSavedRecognitionCompleteSilence()
-        val dictionaryLoadError = try {
-            loadAssetDictionaries()
-            null
-        } catch (error: Exception) {
-            Log.e("SpeechVG_Assets", "Could not load asset dictionaries.", error)
-            "Could not load asset dictionaries: ${error.message ?: "unknown error"}"
-        }
-        if (dictionaryLoadError == null) initializeSpeech()
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(
                 primary = Green,
@@ -347,9 +343,31 @@ class MainActivity : androidx.activity.ComponentActivity() {
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             Text("Dictionary loading failed.", color = Coral, fontSize = 20.sp)
-                            Text(dictionaryLoadError, color = Ink, fontSize = 14.sp)
+                            Text(dictionaryLoadError.orEmpty(), color = Ink, fontSize = 14.sp)
                         }
                     }
+                }
+            }
+            dictionaryLoadJob = lifecycleScope.launch {
+                try {
+                    val loaded = withContext(Dispatchers.IO) {
+                        practiceDatabase.finishOpenSessions()
+                        loadAssetDictionaries()
+                    }
+                    uiState = uiState.copy(
+                        assetHierarchy = loaded.hierarchy,
+                        selectedStudyRecognitionLanguages = loaded.studyRecognitionLanguages,
+                        directionReversedByAssetPath = loaded.directions,
+                        selectedQuestionCount = loaded.selectedQuestionCount,
+                        loadStatus = loaded.loadStatus,
+                        dictionariesReady = true,
+                    )
+                    initializeSpeech()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    Log.e("SpeechVG_Assets", "Could not load asset dictionaries.", error)
+                    dictionaryLoadError = "Could not load asset dictionaries: ${error.message ?: "unknown error"}"
                 }
             }
         }
@@ -857,19 +875,10 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
     }
 
-    private fun loadAssetDictionaries() {
+    private fun loadAssetDictionaries(): LoadedAssetDictionaries {
         val loaded = loadAssetDictionariesFromAssets(uiState.recognitionLanguages)
         practiceDatabase.createIndexesAfterDictionaryImport()
-        updateState {
-            copy(
-                assetHierarchy = loaded.hierarchy,
-                selectedStudyRecognitionLanguages = loaded.studyRecognitionLanguages,
-                directionReversedByAssetPath = loaded.directions,
-                selectedQuestionCount = loaded.selectedQuestionCount,
-                loadStatus = loaded.loadStatus,
-                dictionariesReady = true,
-            )
-        }
+        return loaded
     }
 
     private fun loadAssetDictionariesFromAssets(
@@ -2190,7 +2199,12 @@ class MainActivity : androidx.activity.ComponentActivity() {
         speechRecognizer = null
         textToSpeech?.shutdown()
         textToSpeech = null
-        practiceDatabase.close()
+        val loadJob = dictionaryLoadJob
+        if (loadJob != null && !loadJob.isCompleted) {
+            loadJob.invokeOnCompletion { practiceDatabase.close() }
+        } else {
+            practiceDatabase.close()
+        }
         super.onDestroy()
     }
 
