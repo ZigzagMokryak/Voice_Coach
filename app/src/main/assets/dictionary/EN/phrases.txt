@@ -4,9 +4,9 @@
 Я собираюсь найти тебя и спасти. | I am going to find you and rescue you.
 Поступки говорят громче слов! | Actions speak louder than words!
 Земля вращается вокруг Солнца. | The Earth goes around the Sun.
-Я обычно встаю в 7 часов утра. | I usually get up at 7 o'clock in the morning.
-Магазины закрываются в 6 вечера. | The shops close at 6 p.m.
-Вода кипит при 100 градусах Цельсия. | Water boils at 100 degrees Celsius.
+Я обычно встаю в 7 часов утра. | I usually get up at 7 o'clock in the morning.| I usually get up at 7:00 in the morning.
+Магазины закрываются в 6 вечера. | The shops close at 6 p.m. | The shops close at 6:00 p.m.
+Вода кипит при 100 градусах Цельсия. | Water boils at 100 degrees Celsius. | Water boils at 100 ° Celsius.
 Мой брат живет в Лондоне. | My brother lives in London.
 Она не часто пьет кофе. | She doesn't drink coffee very often.
 Что означает это слово? | What does this word mean?
