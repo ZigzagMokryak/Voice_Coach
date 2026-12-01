@@ -514,31 +514,51 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
         sessionId: Long,
         questionId: Long,
         sessionQuestionId: Long?,
+        isWorkingOnMistakes: Boolean,
     ): Long {
         val db = writableDatabase
-        if (sessionQuestionId != null) {
-            db.query(
-                "SESSION_QUESTIONS",
-                arrayOf("ID"),
-                "ID = ? AND SESSION_ID = ? AND QUESTION_ID = ?",
-                arrayOf(sessionQuestionId.toString(), sessionId.toString(), questionId.toString()),
-                null,
-                null,
-                null,
-            ).use { cursor ->
-                check(cursor.moveToFirst()) { "Session question $sessionQuestionId no longer exists." }
+        db.beginTransaction()
+        try {
+            val rowId: Long
+            val firstTry: Boolean
+            if (sessionQuestionId != null) {
+                rowId = sessionQuestionId
+                firstTry = db.query(
+                    "SESSION_QUESTIONS",
+                    arrayOf("TIPS_COUNT"),
+                    "ID = ? AND SESSION_ID = ? AND QUESTION_ID = ?",
+                    arrayOf(sessionQuestionId.toString(), sessionId.toString(), questionId.toString()),
+                    null,
+                    null,
+                    null,
+                ).use { cursor ->
+                    check(cursor.moveToFirst()) { "Session question $sessionQuestionId no longer exists." }
+                    cursor.getInt(0) == 0
+                }
+            } else {
+                rowId = db.insertOrThrow(
+                    "SESSION_QUESTIONS",
+                    null,
+                    ContentValues().apply {
+                        put("SESSION_ID", sessionId)
+                        put("QUESTION_ID", questionId)
+                        put("TIPS_COUNT", 0)
+                    },
+                )
+                firstTry = true
             }
-            return sessionQuestionId
+            val errorAdjustment = errorCountAdjustmentForCorrectAnswer(firstTry, isWorkingOnMistakes)
+            if (errorAdjustment != 0) {
+                db.execSQL(
+                    "UPDATE QUESTIONS SET ERROR_COUNT = MAX(0, ERROR_COUNT + ?) WHERE ID = ?",
+                    arrayOf<Any>(errorAdjustment, questionId),
+                )
+            }
+            db.setTransactionSuccessful()
+            return rowId
+        } finally {
+            db.endTransaction()
         }
-        return db.insertOrThrow(
-            "SESSION_QUESTIONS",
-            null,
-            ContentValues().apply {
-                put("SESSION_ID", sessionId)
-                put("QUESTION_ID", questionId)
-                put("TIPS_COUNT", 0)
-            },
-        )
     }
 
     fun countMistakenQuestions(sessionId: Long): Int =

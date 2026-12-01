@@ -1842,6 +1842,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
                             sessionId,
                             questionId,
                             currentSessionQuestionId,
+                            isWorkingOnMistakes,
                         )
                     }
                 }
@@ -2980,6 +2981,9 @@ internal fun defaultAssetSelection(): Set<String> = emptySet()
 
 internal fun errorCountIncrementForMistake(multiplier: Int, firstWrongAttempt: Boolean): Int =
     if (firstWrongAttempt) multiplier else 0
+
+internal fun errorCountAdjustmentForCorrectAnswer(firstTry: Boolean, isWorkingOnMistakes: Boolean): Int =
+    if (firstTry && !isWorkingOnMistakes) -1 else 0
 
 internal fun selectedAssetPaths(nodes: List<HierarchyNode>): Set<String> =
     allAssetFiles(nodes).filter { it.selected }.mapTo(mutableSetOf()) { it.assetPath }

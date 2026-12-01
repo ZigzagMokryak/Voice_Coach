@@ -227,6 +227,13 @@ class PhraseTest {
     }
 
     @Test
+    fun firstTryCorrectAnswerDecrementsErrorsOnlyInMainSession() {
+        assertEquals(-1, errorCountAdjustmentForCorrectAnswer(firstTry = true, isWorkingOnMistakes = false))
+        assertEquals(0, errorCountAdjustmentForCorrectAnswer(firstTry = false, isWorkingOnMistakes = false))
+        assertEquals(0, errorCountAdjustmentForCorrectAnswer(firstTry = true, isWorkingOnMistakes = true))
+    }
+
+    @Test
     fun dictionaryFilesAreUncheckedByDefault() {
         assertTrue(defaultAssetSelection().isEmpty())
     }
