@@ -151,34 +151,6 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    fun loadActiveQuestions(isWord: Boolean = false): List<Phrase> {
-        val questions = mutableListOf<Phrase>()
-        readableDatabase.query(
-            "QUESTIONS",
-            arrayOf("ID", "QTEXT", "TRANSLATION", "ACCEPTED_TRANSLATIONS", "CEFR", "IS_WORD", "FREQUENCY", "ERROR_COUNT", "HIERARHY_ID"),
-            "ACTIVE = 1 AND IS_WORD = ?",
-            arrayOf(if (isWord) "1" else "0"),
-            null,
-            null,
-            "ERROR_COUNT DESC, FREQUENCY DESC, ID ASC",
-        ).use { cursor ->
-            while (cursor.moveToNext()) {
-                questions += Phrase(
-                    prompt = cursor.getString(1),
-                    translation = cursor.getString(2),
-                    acceptedTranslations = decodeTranslations(cursor.getString(3)),
-                    questionId = cursor.getLong(0),
-                    cefr = cursor.getString(4),
-                    isWord = cursor.getInt(5) != 0,
-                    frequency = cursor.getInt(6),
-                    errorCount = cursor.getInt(7),
-                    hierarchyId = cursor.getLong(8).takeUnless { cursor.isNull(8) },
-                )
-            }
-        }
-        return questions
-    }
-
     fun replaceActiveQuestions(phrases: List<Phrase>): List<Phrase> {
         val db = writableDatabase
         val result = mutableListOf<Phrase>()
@@ -354,19 +326,44 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    fun loadQuestionsForHierarchy(hierarchyId: Long): List<Phrase> {
-        val questions = mutableListOf<Phrase>()
+    fun loadQuestionIdsForHierarchies(hierarchyIds: List<Long>): List<Long> {
+        if (hierarchyIds.isEmpty()) return emptyList()
+        val placeholders = hierarchyIds.joinToString(",") { "?" }
+        return readableDatabase.rawQuery(
+            """
+            SELECT ID FROM QUESTIONS
+            WHERE ACTIVE = 1 AND HIERARHY_ID IN ($placeholders)
+            ORDER BY ERROR_COUNT DESC, FREQUENCY DESC, ID ASC
+            """.trimIndent(),
+            hierarchyIds.map(Long::toString).toTypedArray(),
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) add(cursor.getLong(0))
+            }
+        }
+    }
+
+    fun loadQuestionIdsForHierarchy(hierarchyId: Long): List<Long> =
+        loadQuestionIdsForHierarchies(listOf(hierarchyId))
+
+    fun loadQuestion(questionId: Long): Phrase? =
         readableDatabase.query(
             "QUESTIONS",
-            arrayOf("ID", "QTEXT", "TRANSLATION", "ACCEPTED_TRANSLATIONS", "CEFR", "IS_WORD", "FREQUENCY", "ERROR_COUNT"),
-            "ACTIVE = 1 AND HIERARHY_ID = ?",
-            arrayOf(hierarchyId.toString()),
+            arrayOf(
+                "ID", "QTEXT", "TRANSLATION", "ACCEPTED_TRANSLATIONS", "CEFR",
+                "IS_WORD", "FREQUENCY", "ERROR_COUNT", "HIERARHY_ID",
+            ),
+            "ID = ?",
+            arrayOf(questionId.toString()),
             null,
             null,
-            "ERROR_COUNT DESC, FREQUENCY DESC, ID ASC",
+            null,
+            "1",
         ).use { cursor ->
-            while (cursor.moveToNext()) {
-                questions += Phrase(
+            if (!cursor.moveToFirst()) {
+                null
+            } else {
+                Phrase(
                     prompt = cursor.getString(1),
                     translation = cursor.getString(2),
                     acceptedTranslations = decodeTranslations(cursor.getString(3)),
@@ -375,12 +372,19 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
                     isWord = cursor.getInt(5) != 0,
                     frequency = cursor.getInt(6),
                     errorCount = cursor.getInt(7),
-                    hierarchyId = hierarchyId,
+                    hierarchyId = cursor.getLong(8).takeUnless { cursor.isNull(8) },
                 )
             }
         }
-        return questions
-    }
+
+    fun countQuestionsForHierarchy(hierarchyId: Long): Int =
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM QUESTIONS WHERE ACTIVE = 1 AND HIERARHY_ID = ?",
+            arrayOf(hierarchyId.toString()),
+        ).use { cursor ->
+            check(cursor.moveToFirst()) { "Could not count questions for hierarchy $hierarchyId." }
+            cursor.getInt(0)
+        }
 
     fun hasQuestionsForHierarchy(hierarchyId: Long): Boolean =
         readableDatabase.query(
@@ -394,7 +398,7 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
             "1",
         ).use { it.moveToFirst() }
 
-    fun replaceQuestionsForHierarchy(hierarchyId: Long, questions: List<Phrase>): List<Phrase> {
+    fun replaceQuestionsForHierarchy(hierarchyId: Long, questions: List<Phrase>) {
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -438,20 +442,18 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
                     put("ACTIVE", 1)
                     put("FREQUENCY", phrase.frequency)
                 }
-                val questionId = if (existing == null) {
+                if (existing == null) {
                     db.insertOrThrow("QUESTIONS", null, values).also { insertedId ->
                         if (!hasExistingQuestions) insertedIds[key] = insertedId
                     }
                 } else {
                     db.update("QUESTIONS", values, "ID = ?", arrayOf(existing.toString()))
-                    existing
                 }
             }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
-        return loadQuestionsForHierarchy(hierarchyId)
     }
 
     fun startSession(startedAt: Long = System.currentTimeMillis()): Long {
@@ -541,39 +543,23 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
             cursor.getInt(0)
         }
 
-    fun loadWorkOnMistakes(sessionId: Long, repetitions: Int): List<Phrase> {
-        if (repetitions <= 0) return emptyList()
-        val questions = mutableListOf<Phrase>()
-        readableDatabase.rawQuery(
+    fun loadWorkOnMistakeQuestionIds(sessionId: Long): List<Long> {
+        return readableDatabase.rawQuery(
             """
-            SELECT Q.ID, Q.QTEXT, Q.TRANSLATION, Q.ACCEPTED_TRANSLATIONS, Q.CEFR,
-                   Q.IS_WORD, Q.FREQUENCY, Q.ERROR_COUNT, Q.HIERARHY_ID
-            FROM (
-                SELECT QUESTION_ID
-                FROM SESSION_QUESTIONS
-                WHERE SESSION_ID = ? AND TIPS_COUNT > 0
-                GROUP BY QUESTION_ID
-            ) SQ
-            JOIN QUESTIONS Q ON Q.ID = SQ.QUESTION_ID
-            ORDER BY Q.ID
+            SELECT QUESTION_ID
+            FROM SESSION_QUESTIONS
+            WHERE SESSION_ID = ? AND TIPS_COUNT > 0
+            GROUP BY QUESTION_ID
+            ORDER BY QUESTION_ID
             """.trimIndent(),
             arrayOf(sessionId.toString()),
         ).use { cursor ->
-            while (cursor.moveToNext()) {
-                questions += Phrase(
-                    prompt = cursor.getString(1),
-                    translation = cursor.getString(2),
-                    acceptedTranslations = decodeTranslations(cursor.getString(3)),
-                    questionId = cursor.getLong(0),
-                    cefr = cursor.getString(4),
-                    isWord = cursor.getInt(5) != 0,
-                    frequency = cursor.getInt(6),
-                    errorCount = cursor.getInt(7),
-                    hierarchyId = cursor.getLong(8).takeUnless { cursor.isNull(8) },
-                )
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(cursor.getLong(0))
+                }
             }
         }
-        return repeatQuestionsForWorkOnMistakes(questions, repetitions)
     }
 
     fun loadHistory(): List<PracticeSessionHistory> {

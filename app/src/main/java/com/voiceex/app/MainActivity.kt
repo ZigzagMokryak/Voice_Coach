@@ -42,6 +42,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -64,9 +66,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TriStateCheckbox
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -86,6 +90,9 @@ import java.util.UUID
 import kotlin.math.roundToInt
 import android.util.Log
 import androidx.compose.foundation.text.selection.SelectionContainer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 
 private val Paper = Color(0xFFF4F6F1)
@@ -139,22 +146,16 @@ private data class LoadedAssetDictionaries(
     val hierarchy: List<HierarchyNode>,
     val studyRecognitionLanguages: Map<String, String>,
     val directions: Map<String, Boolean>,
-    val assetQuestions: Map<String, List<Phrase>>,
-    val phraseQuestions: List<Phrase>,
-    val wordQuestions: List<Phrase>,
-    val sourceText: String,
     val loadStatus: String,
 )
 
-@Volatile
-private var inMemoryLoadedAssetDictionaries: LoadedAssetDictionaries? = null
-
 private data class PracticeUiState(
     val sourceText: String = "",
-    val phrases: List<Phrase> = emptyList(),
-    val wordQuestions: List<Phrase> = emptyList(),
     val isPracticingWords: Boolean = false,
     val currentIndex: Int = 0,
+    val practiceQuestionIds: List<Long> = emptyList(),
+    val practiceQuestionOverrideIds: List<Long>? = null,
+    val currentQuestion: Phrase? = null,
     val isActive: Boolean = false,
     val isPaused: Boolean = false,
     val feedback: String = "Choose Start to begin.",
@@ -186,8 +187,6 @@ private data class PracticeUiState(
     val workOnMistakeRepetitions: Int = 5,
     val workOnMistakeThreshold: Int = DEFAULT_MISTAKE_QUESTION_THRESHOLD,
     val directionReversedByAssetPath: Map<String, Boolean> = emptyMap(),
-    val practiceQuestionOverride: List<Phrase>? = null,
-    val selectedAssetQuestions: List<Phrase> = emptyList(),
     val workOnMistakesAvailable: Boolean = false,
     val historySessions: List<PracticeSessionHistory> = emptyList(),
     val historyDetails: List<SessionQuestionDetail> = emptyList(),
@@ -195,38 +194,16 @@ private data class PracticeUiState(
     val historyStatus: String = "",
     val dictionaryStatus: String = "",
     val assetHierarchy: List<HierarchyNode> = emptyList(),
-    val assetQuestions: Map<String, List<Phrase>> = emptyMap(),
 ) {
-    val activeQuestions: List<Phrase>
-        get() = practiceQuestionOverride ?: selectedAssetQuestions
-    fun buildSelectedAssetQuestions(): List<Phrase> {
-        val selectedPaths = selectedAssetPaths(assetHierarchy)
-        return assetQuestions.entries
-            .filter { it.key in selectedPaths }
-            .flatMap { (assetPath, questions) ->
-                val languageCode = dictionaryLanguageCode(assetPath) ?: "EN"
-                questions.map { question ->
-                    question.copy(assetPath = assetPath)
-                        .withDirectionReversed(
-                            reversed = directionReversedByAssetPath[assetPath] == true,
-                            studyLanguageCode = languageCode,
-                            primaryLanguageCode = PRIMARY_LANGUAGE_CODE,
-                        )
-                }
-            }
-            .sortedWith(
-                compareByDescending<Phrase> { it.errorCount }
-                    .thenByDescending { it.frequency }
-                    .thenBy { it.questionId ?: Long.MAX_VALUE },
-            )
-    }
+    val activeQuestionCount: Int
+        get() = practiceQuestionIds.size
     val studyLanguageCode: String
         get() = selectedAssetPaths(assetHierarchy)
             .firstNotNullOfOrNull(::dictionaryLanguageCode)
             ?: "EN"
     val currentAnswerRecognitionLanguage: String
         get() {
-            val answerCode = activeQuestions.getOrNull(currentIndex)?.answerLanguageCode ?: studyLanguageCode
+            val answerCode = currentQuestion?.answerLanguageCode ?: studyLanguageCode
             return if (answerCode == PRIMARY_LANGUAGE_CODE) {
                 selectedPrimaryRecognitionLanguage
             } else {
@@ -234,7 +211,7 @@ private data class PracticeUiState(
             }
         }
     val currentQuestionDirection: String
-        get() = activeQuestions.getOrNull(currentIndex)?.let {
+        get() = currentQuestion?.let {
             "${it.promptLanguageCode} → ${it.answerLanguageCode}"
         } ?: "$PRIMARY_LANGUAGE_CODE → $studyLanguageCode"
 }
@@ -356,6 +333,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
                             onMistakeRepetitionsChange = ::saveMistakeRepetitions,
                             onMistakeThresholdChange = ::saveMistakeThreshold,
                             onOpenHistory = ::loadHistory,
+                            onLoadDictionaryQuestionIds = ::loadDictionaryQuestionIds,
+                            onLoadDictionaryQuestion = { questionId -> practiceDatabase.loadQuestion(questionId) },
                             onSaveDictionaryQuestion = ::saveDictionaryQuestion,
                             onToggleDictionaryDirection = ::toggleDictionaryDirection,
                             onShowHistoryDetails = ::showHistoryDetails,
@@ -878,22 +857,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun loadAssetDictionaries() {
-        val loaded = inMemoryLoadedAssetDictionaries ?: run {
-            loadAssetDictionariesFromAssets(uiState.recognitionLanguages)
-        }
-        if (inMemoryLoadedAssetDictionaries != null) {
-            Log.i("SpeechVG_Assets", "Restored dictionaries from the in-memory cache.")
-        }
+        val loaded = loadAssetDictionariesFromAssets(uiState.recognitionLanguages)
         practiceDatabase.createIndexesAfterDictionaryImport()
         updateState {
             copy(
                 assetHierarchy = loaded.hierarchy,
                 selectedStudyRecognitionLanguages = loaded.studyRecognitionLanguages,
                 directionReversedByAssetPath = loaded.directions,
-                assetQuestions = loaded.assetQuestions,
-                phrases = loaded.phraseQuestions,
-                wordQuestions = loaded.wordQuestions,
-                sourceText = loaded.sourceText,
                 loadStatus = loaded.loadStatus,
                 dictionariesReady = true,
             )
@@ -949,22 +919,18 @@ class MainActivity : androidx.activity.ComponentActivity() {
             contentVersion = DICTIONARY_ASSET_CONTENT_VERSION,
             hasCompleteCachedAssets = hasCompleteCachedAssets,
         )
-        val loadedQuestions = linkedMapOf<String, List<Phrase>>()
+        var questionCount = 0
         hierarchyDictionaryFiles.forEach { file ->
             val hierarchyId = file.id ?: error("Hierarchy ID was not created for ${file.assetPath}.")
-            val questions = if (shouldImportAssets) {
+            if (shouldImportAssets) {
                 val content = assets.open(file.assetPath).use { input ->
                     decodeDictionaryAsset(input.readBytes())
                 }
-                practiceDatabase.replaceQuestionsForHierarchy(
-                    hierarchyId,
-                    parseAssetQuestions(file.assetPath, content),
-                )
+                val questions = parseAssetQuestions(file.assetPath, content)
+                practiceDatabase.replaceQuestionsForHierarchy(hierarchyId, questions)
+                questionCount += questions.size
             } else {
-                practiceDatabase.loadQuestionsForHierarchy(hierarchyId)
-            }
-            loadedQuestions[file.assetPath] = questions.map {
-                it.copy(assetPath = file.assetPath, hierarchyId = hierarchyId)
+                questionCount += practiceDatabase.countQuestionsForHierarchy(hierarchyId)
             }
         }
 
@@ -974,23 +940,17 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 .apply()
         }
 
-        val allQuestions = loadedQuestions.values.flatten()
-        val phraseQuestions = allQuestions.filterNot { it.isWord }
         val elapsedMillis = android.os.SystemClock.elapsedRealtime() - startTime
         Log.i(
             "SpeechVG_Assets",
-            "Loaded ${allQuestions.size} questions from ${loadedQuestions.size} files " +
+            "Verified $questionCount questions in ${hierarchyDictionaryFiles.size} files " +
                 "in ${elapsedMillis}ms; importedAssets=$shouldImportAssets",
         )
         return LoadedAssetDictionaries(
             hierarchy = hierarchy,
             studyRecognitionLanguages = studyRecognitionLanguages,
             directions = directions,
-            assetQuestions = loadedQuestions,
-            phraseQuestions = phraseQuestions,
-            wordQuestions = allQuestions.filter { it.isWord },
-            sourceText = PhraseParser.format(phraseQuestions),
-            loadStatus = "Loaded ${allQuestions.size} questions from ${loadedQuestions.size} asset files.",
+            loadStatus = "Dictionary assets are ready: $questionCount questions in ${hierarchyDictionaryFiles.size} files.",
         )
     }
 
@@ -1128,29 +1088,52 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun requestMicrophoneAndStart() {
-        val selectedAssetPaths = selectedAssetPaths(uiState.assetHierarchy)
-        if (uiState.practiceQuestionOverride == null && selectedAssetPaths.isEmpty()) {
+        val selectedPaths = selectedAssetPaths(uiState.assetHierarchy)
+        if (uiState.practiceQuestionOverrideIds == null && selectedPaths.isEmpty()) {
             updateState { copy(recognitionStatus = "No asset nodes are selected for testing.") }
             return
         }
-        val questions = uiState.activeQuestions
-        if (questions.isEmpty()) {
+        if (uiState.isActive) {
+            resetPractice()
+            return
+        }
+        val questionIds = uiState.practiceQuestionOverrideIds ?: try {
+            val selectedHierarchyIds = allAssetFiles(uiState.assetHierarchy)
+                .filter { it.assetPath in selectedPaths }
+                .mapNotNull { it.id }
+            practiceDatabase.loadQuestionIdsForHierarchies(selectedHierarchyIds)
+        } catch (error: SQLiteException) {
+            updateState { copy(recognitionStatus = "Could not load selected question IDs: ${error.message}") }
+            return
+        }
+        if (questionIds.isEmpty()) {
             updateState { copy(recognitionStatus = "The selected assets contain no practice questions.") }
             return
+        }
+        val firstQuestion = try {
+            loadPracticeQuestion(questionIds.first())
+        } catch (error: SQLiteException) {
+            updateState { copy(recognitionStatus = "Could not load the first question: ${error.message}") }
+            return
+        } ?: run {
+            updateState { copy(recognitionStatus = "The first selected question no longer exists.") }
+            return
+        }
+        updateState {
+            copy(
+                practiceQuestionIds = questionIds,
+                currentQuestion = firstQuestion,
+                currentIndex = 0,
+            )
         }
         offlineRecognitionBlockReason(uiState.currentAnswerRecognitionLanguage)?.let { reason ->
             updateState { copy(recognitionStatus = reason) }
             return
         }
         if (!ensureSpeechRecognizer()) return
-        if (uiState.isActive) {
-            resetPractice()
-            return
-        }
         updateState {
             copy(
                 currentIndex = 0,
-                practiceQuestionOverride = uiState.practiceQuestionOverride,
                 isActive = false,
                 feedback = "Starting practice.",
                 recognitionStatus = "",
@@ -1163,6 +1146,21 @@ class MainActivity : androidx.activity.ComponentActivity() {
         } else {
             microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
         }
+    }
+
+    private fun loadPracticeQuestion(questionId: Long): Phrase? {
+        val question = practiceDatabase.loadQuestion(questionId) ?: return null
+        val assetPath = question.hierarchyId?.let { hierarchyId ->
+            allAssetFiles(uiState.assetHierarchy)
+                .firstOrNull { it.id == hierarchyId }
+                ?.assetPath
+        }.orEmpty()
+        val studyLanguageCode = dictionaryLanguageCode(assetPath) ?: uiState.studyLanguageCode
+        return question.copy(assetPath = assetPath).withDirectionReversed(
+            reversed = uiState.directionReversedByAssetPath[assetPath] == true,
+            studyLanguageCode = studyLanguageCode,
+            primaryLanguageCode = PRIMARY_LANGUAGE_CODE,
+        )
     }
 
     private fun pausePractice() {
@@ -1218,24 +1216,28 @@ class MainActivity : androidx.activity.ComponentActivity() {
             isWorkingOnMistakes = false
             updateState {
                 copy(
-                    practiceQuestionOverride = null,
+                    practiceQuestionOverrideIds = null,
+                    practiceQuestionIds = emptyList(),
+                    currentQuestion = null,
                     workOnMistakesAvailable = false,
                     recognitionStatus = "Work on mistakes is disabled because its multiplier is 0.",
                 )
             }
             return
         }
-        val questions = runCatching { workOnMistakeQuestions(sourceSessionId) }
+        val questionIds = runCatching { workOnMistakeQuestionIds(sourceSessionId) }
             .onFailure { error ->
                 updateState { copy(recognitionStatus = "Could not load work-on-mistakes questions: ${error.message}") }
             }
             .getOrNull() ?: return
-        if (questions.isEmpty()) {
+        if (questionIds.isEmpty()) {
             lastCompletedSessionId = null
             isWorkingOnMistakes = false
             updateState {
                 copy(
-                    practiceQuestionOverride = null,
+                    practiceQuestionOverrideIds = null,
+                    practiceQuestionIds = emptyList(),
+                    currentQuestion = null,
                     workOnMistakesAvailable = false,
                     recognitionStatus = "This session has no questions with mistakes.",
                 )
@@ -1247,7 +1249,9 @@ class MainActivity : androidx.activity.ComponentActivity() {
         currentSessionQuestionId = null
         updateState {
             copy(
-                practiceQuestionOverride = questions,
+                practiceQuestionOverrideIds = questionIds,
+                practiceQuestionIds = questionIds,
+                currentQuestion = null,
                 workOnMistakesAvailable = false,
                 currentIndex = 0,
                 isPaused = false,
@@ -1272,34 +1276,24 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
     }
 
-    private fun workOnMistakeQuestions(sessionId: Long): List<Phrase> {
-        val assetPathsByHierarchyId = allAssetFiles(uiState.assetHierarchy)
-            .mapNotNull { file -> file.id?.let { it to file.assetPath } }
-            .toMap()
-        return practiceDatabase.loadWorkOnMistakes(sessionId, uiState.workOnMistakeRepetitions).map { question ->
-            val assetPath = question.hierarchyId?.let(assetPathsByHierarchyId::get).orEmpty()
-            val studyLanguageCode = dictionaryLanguageCode(assetPath) ?: uiState.studyLanguageCode
-            question.copy(assetPath = assetPath)
-                .withDirectionReversed(
-                    reversed = uiState.directionReversedByAssetPath[assetPath] == true,
-                    studyLanguageCode = studyLanguageCode,
-                        primaryLanguageCode = PRIMARY_LANGUAGE_CODE,
-                )
-        }
-    }
+    private fun workOnMistakeQuestionIds(sessionId: Long): List<Long> =
+        practiceDatabase.loadWorkOnMistakeQuestionIds(sessionId)
+            .flatMap { questionId -> List(uiState.workOnMistakeRepetitions) { questionId } }
 
     private fun finishPracticeRound(): Boolean {
         val sessionId = finishHistorySession() ?: return false
         currentSessionQuestionId = null
-        val mistakes = runCatching { workOnMistakeQuestions(sessionId) }
+        val mistakeQuestionIds = runCatching { workOnMistakeQuestionIds(sessionId) }
             .onFailure { error ->
                 updateState { copy(recognitionStatus = "Could not check remaining mistakes: ${error.message}") }
             }
             .getOrNull() ?: emptyList()
-        if (isWorkingOnMistakes && mistakes.isNotEmpty()) {
+        if (isWorkingOnMistakes && mistakeQuestionIds.isNotEmpty()) {
             updateState {
                 copy(
-                    practiceQuestionOverride = mistakes,
+                    practiceQuestionOverrideIds = mistakeQuestionIds,
+                    practiceQuestionIds = mistakeQuestionIds,
+                    currentQuestion = null,
                     currentIndex = 0,
                     isActive = false,
                     reveal = null,
@@ -1315,14 +1309,16 @@ class MainActivity : androidx.activity.ComponentActivity() {
             lastCompletedSessionId = null
             updateState {
                 copy(
-                    practiceQuestionOverride = null,
+                    practiceQuestionOverrideIds = null,
+                    practiceQuestionIds = emptyList(),
+                    currentQuestion = null,
                     workOnMistakesAvailable = false,
                 )
             }
         } else {
-            lastCompletedSessionId = sessionId.takeIf { mistakes.isNotEmpty() }
+            lastCompletedSessionId = sessionId.takeIf { mistakeQuestionIds.isNotEmpty() }
             updateState {
-                copy(workOnMistakesAvailable = mistakes.isNotEmpty())
+                copy(workOnMistakesAvailable = mistakeQuestionIds.isNotEmpty())
             }
         }
         return false
@@ -1359,24 +1355,19 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun beginPrompt() {
-        if (uiState.activeQuestions.any { it.questionId == null }) {
-            runCatching { practiceDatabase.replaceActiveQuestions(uiState.activeQuestions) }
-                .onSuccess { questions ->
-                    uiState = if (uiState.isPracticingWords) {
-                        uiState.copy(wordQuestions = questions)
-                    } else {
-                        uiState.copy(
-                            phrases = questions,
-                            sourceText = PhraseParser.format(questions),
-                        )
-                    }
-                }
-                .onFailure { error ->
-                    updateState { copy(recognitionStatus = "Could not prepare questions for session history: ${error.message}") }
-                    return
-                }
+        val questionId = uiState.practiceQuestionIds.getOrNull(uiState.currentIndex) ?: return
+        val phrase = uiState.currentQuestion?.takeIf { it.questionId == questionId } ?: try {
+            loadPracticeQuestion(questionId)
+        } catch (error: SQLiteException) {
+            updateState { copy(recognitionStatus = "Could not load question $questionId: ${error.message}") }
+            return
+        } ?: run {
+            updateState { copy(recognitionStatus = "Question $questionId no longer exists.") }
+            return
         }
-        val phrase = uiState.activeQuestions.getOrNull(uiState.currentIndex) ?: return
+        if (uiState.currentQuestion !== phrase) {
+            updateState { copy(currentQuestion = phrase) }
+        }
         if (!startPracticeService()) return
         if (!uiState.isActive && currentSessionId == null) {
             try {
@@ -1643,7 +1634,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
             is PhraseNavigationCommand.NextPhrases -> {
                 val nextIndex = uiState.currentIndex + navigationCommand.count
                 if (nextIndex > uiState.currentIndex &&
-                    nextIndex < uiState.activeQuestions.size &&
+                    nextIndex < uiState.activeQuestionCount &&
                     startWorkOnMistakesAtTransition()
                 ) return
                 updateState {
@@ -1663,7 +1654,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private fun skip10_Questions() {
         currentSessionQuestionId = null
         val nextIndex = uiState.currentIndex + 10
-        val isComplete = nextIndex >= uiState.activeQuestions.size
+        val isComplete = nextIndex >= uiState.activeQuestionCount
         updateState {
             copy(
                 currentIndex = nextIndex,
@@ -1688,7 +1679,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private fun skipQuestion() {
         currentSessionQuestionId = null
         val nextIndex = uiState.currentIndex + 1
-        val isComplete = nextIndex >= uiState.activeQuestions.size
+        val isComplete = nextIndex >= uiState.activeQuestionCount
         updateState {
             copy(
                 currentIndex = nextIndex,
@@ -1826,7 +1817,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun checkAnswer(alternativesArray: List<ArrayList<String>>) {
-        val phrase = uiState.activeQuestions.getOrNull(uiState.currentIndex) ?: return
+        val phrase = uiState.currentQuestion ?: return
         val recognizedError = StringBuilder("")
 
         if (matchesPhrase(phrase, alternativesArray, recognizedError)) {
@@ -1853,7 +1844,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
             }
             speakStudyLanguage("Correct.") {
                 val nextIndex = uiState.currentIndex + 1
-                if (nextIndex >= uiState.activeQuestions.size) {
+                if (nextIndex >= uiState.activeQuestionCount) {
                     updateState {
                         copy(
                             currentIndex = nextIndex,
@@ -2033,7 +2024,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
                         updateState {
                             copy(
                                 sourceText = content,
-                                phrases = phrases,
                                 currentIndex = 0,
                                 firstTryRating = FirstTryRating(),
                                 reveal = null,
@@ -2059,17 +2049,16 @@ class MainActivity : androidx.activity.ComponentActivity() {
                     return
                 }
                 stopPractice()
-                runCatching { practiceDatabase.replaceActiveQuestions(phrases) }
+                val savedQuestions = runCatching { practiceDatabase.replaceActiveQuestions(phrases) }
                     .onFailure { error ->
                         updateState { copy(loadStatus = "Could not save questions to the database: ${error.message}") }
                         return@onSuccess
                     }
-                val savedQuestions = practiceDatabase.loadActiveQuestions(isWord = false)
+                    .getOrNull() ?: return@onSuccess
                 getPreferences(MODE_PRIVATE).edit().remove(PHRASES_KEY).apply()
                 updateState {
                     copy(
                         sourceText = PhraseParser.format(savedQuestions),
-                        phrases = savedQuestions,
                         currentIndex = 0,
                         firstTryRating = FirstTryRating(),
                         reveal = null,
@@ -2101,18 +2090,15 @@ class MainActivity : androidx.activity.ComponentActivity() {
                     "Question $questionId no longer exists."
                 }
             }
-            practiceDatabase.loadQuestionsForHierarchy(hierarchyId)
-        }.onSuccess { questions ->
-            updateState {
-                copy(
-                    assetQuestions = assetQuestions + (assetPath to questions),
-                    dictionaryStatus = "${if (questionId == null) "Added" else "Saved"} question in $assetPath.",
-                )
-            }
+        }.onSuccess {
+            updateState { copy(dictionaryStatus = "${if (questionId == null) "Added" else "Saved"} question in $assetPath.") }
         }.onFailure { error ->
             updateState { copy(dictionaryStatus = "Could not save question in $assetPath: ${error.message}") }
         }.isSuccess
     }
+
+    private fun loadDictionaryQuestionIds(hierarchyId: Long): List<Long> =
+        practiceDatabase.loadQuestionIdsForHierarchy(hierarchyId)
 
     private fun loadHistory() {
         runCatching { practiceDatabase.loadHistory() }
@@ -2169,34 +2155,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private fun updateState(update: PracticeUiState.() -> PracticeUiState) {
         runOnUiThread {
             val previousState = uiState
-            val updatedState = uiState.update()
-            val selectedQuestionsChanged =
-                updatedState.assetQuestions !== previousState.assetQuestions ||
-                    updatedState.assetHierarchy !== previousState.assetHierarchy ||
-                    updatedState.directionReversedByAssetPath !== previousState.directionReversedByAssetPath
-            val stateWithQuestions = if (selectedQuestionsChanged) {
-                updatedState.copy(selectedAssetQuestions = updatedState.buildSelectedAssetQuestions())
-            } else {
-                updatedState
-            }
+            val stateWithQuestions = uiState.update()
             if (stateWithQuestions.currentIndex != previousState.currentIndex) {
                 getPreferences(MODE_PRIVATE).edit()
                     .putInt(CURRENT_INDEX_KEY, stateWithQuestions.currentIndex)
                     .apply()
             }
             uiState = stateWithQuestions
-            if (stateWithQuestions.dictionariesReady) {
-                inMemoryLoadedAssetDictionaries = LoadedAssetDictionaries(
-                    hierarchy = stateWithQuestions.assetHierarchy,
-                    studyRecognitionLanguages = stateWithQuestions.selectedStudyRecognitionLanguages,
-                    directions = stateWithQuestions.directionReversedByAssetPath,
-                    assetQuestions = stateWithQuestions.assetQuestions,
-                    phraseQuestions = stateWithQuestions.phrases,
-                    wordQuestions = stateWithQuestions.wordQuestions,
-                    sourceText = stateWithQuestions.sourceText,
-                    loadStatus = stateWithQuestions.loadStatus,
-                )
-            }
         }
     }
 
@@ -2257,6 +2222,8 @@ private fun VoicePracticeScreen(
     onMistakeRepetitionsChange: (Int) -> Unit,
     onMistakeThresholdChange: (Int) -> Unit,
     onOpenHistory: () -> Unit,
+    onLoadDictionaryQuestionIds: (Long) -> List<Long>,
+    onLoadDictionaryQuestion: (Long) -> Phrase?,
     onSaveDictionaryQuestion: (String, Long, Long?, String, String, String, Int, Boolean) -> Boolean,
     onToggleDictionaryDirection: (String) -> Unit,
     onShowHistoryDetails: (Long, Boolean) -> Unit,
@@ -2588,9 +2555,10 @@ private fun VoicePracticeScreen(
         } else if (dictionaryOpen) {
             AssetDictionaryScreen(
                 assetHierarchy = state.assetHierarchy,
-                assetQuestions = state.assetQuestions,
                 status = state.dictionaryStatus.ifBlank { state.loadStatus },
                 onHierarchyChanged = onHierarchyChanged,
+                onLoadQuestionIds = onLoadDictionaryQuestionIds,
+                onLoadQuestion = onLoadDictionaryQuestion,
                 onSaveQuestion = onSaveDictionaryQuestion,
                 onToggleDirection = onToggleDictionaryDirection,
                 state = state,
@@ -2627,7 +2595,7 @@ private fun VoicePracticeScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.Bottom,
                     ) {
-                        val questionProgress = state.activeQuestions.size.takeIf { it > 0 }?.let {
+                        val questionProgress = state.activeQuestionCount.takeIf { it > 0 }?.let {
                             "${(state.currentIndex + 1).coerceAtMost(it)} / $it"
                         } ?: "0"
                         Column(
@@ -2657,8 +2625,8 @@ private fun VoicePracticeScreen(
                         }
                     }
                     LinearProgressIndicator(
-                        progress = if (state.activeQuestions.isEmpty()) 0f else {
-                            (state.currentIndex.toFloat() / state.activeQuestions.size).coerceIn(0f, 1f)
+                        progress = if (state.activeQuestionCount == 0) 0f else {
+                            (state.currentIndex.toFloat() / state.activeQuestionCount).coerceIn(0f, 1f)
                         },
                         modifier = Modifier.fillMaxWidth(),
                         color = Green,
@@ -2666,8 +2634,8 @@ private fun VoicePracticeScreen(
                     )
                     SelectionContainer {
                         Text(
-                            text = state.activeQuestions.getOrNull(state.currentIndex)?.prompt
-                                ?: if (state.activeQuestions.isNotEmpty()) "Practice complete"
+                            text = state.currentQuestion?.prompt
+                                ?: if (state.activeQuestionCount > 0 && state.currentIndex >= state.activeQuestionCount) "Practice complete"
                                 else "Select questions in Dictionary",
                             modifier = Modifier.padding(top = 12.dp, bottom = 4.dp),
                             color = Ink,
@@ -2728,7 +2696,10 @@ private fun VoicePracticeScreen(
                     ) {
                         Button(
                             onClick = onStartPractice,
-                            enabled = state.activeQuestions.isNotEmpty() || state.workOnMistakesAvailable || state.isPaused,
+                            enabled = selectedAssetPaths(state.assetHierarchy).isNotEmpty() ||
+                                state.practiceQuestionIds.isNotEmpty() ||
+                                state.workOnMistakesAvailable ||
+                                state.isPaused,
                             modifier = Modifier.weight(1f).height(50.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = if (state.isActive) GreenDark else Green,
@@ -3158,9 +3129,10 @@ private fun HierarchyNodeRow(
 @Composable
 private fun AssetDictionaryScreen(
     assetHierarchy: List<HierarchyNode>,
-    assetQuestions: Map<String, List<Phrase>>,
     status: String,
     onHierarchyChanged: (List<HierarchyNode>) -> Unit,
+    onLoadQuestionIds: (Long) -> List<Long>,
+    onLoadQuestion: (Long) -> Phrase?,
     onSaveQuestion: (String, Long, Long?, String, String, String, Int, Boolean) -> Boolean,
     onToggleDirection: (String) -> Unit,
     state: PracticeUiState,
@@ -3171,6 +3143,7 @@ private fun AssetDictionaryScreen(
     var openedLanguageFolder by remember { mutableStateOf<HierarchyNode?>(null) }
     var questionBeingEdited by remember { mutableStateOf<Phrase?>(null) }
     var questionEditorOpen by remember { mutableStateOf(false) }
+    var addQuestionIsWord by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("Dictionary", color = Ink, fontSize = 28.sp, fontFamily = FontFamily.Serif)
         Text(
@@ -3221,7 +3194,26 @@ private fun AssetDictionaryScreen(
         )
     }
     openedFile?.let { file ->
-        val questions = assetQuestions[file.assetPath].orEmpty()
+        var questionIds by remember(file.assetPath) { mutableStateOf<List<Long>?>(null) }
+        var fileLoadError by remember(file.assetPath) { mutableStateOf<String?>(null) }
+        var refreshKey by remember(file.assetPath) { mutableStateOf(0) }
+        val scope = rememberCoroutineScope()
+        LaunchedEffect(file.id, refreshKey) {
+            val hierarchyId = file.id
+            if (hierarchyId == null) {
+                fileLoadError = "Could not load ${file.assetPath}: hierarchy ID is missing."
+                questionIds = emptyList()
+            } else {
+                try {
+                    questionIds = withContext(Dispatchers.IO) {
+                        onLoadQuestionIds(hierarchyId)
+                    }
+                    fileLoadError = null
+                } catch (error: Exception) {
+                    fileLoadError = "Could not load ${file.assetPath}: ${error.message}"
+                }
+            }
+        }
         Dialog(onDismissRequest = {
             openedFile = null
             questionEditorOpen = false
@@ -3234,7 +3226,6 @@ private fun AssetDictionaryScreen(
                 Column(
                     modifier = Modifier
                         .heightIn(max = 680.dp)
-                        .verticalScroll(rememberScrollState())
                         .padding(18.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -3258,46 +3249,49 @@ private fun AssetDictionaryScreen(
                     )
                     Button(
                         onClick = {
-                            questionBeingEdited = null
-                            questionEditorOpen = true
+                            scope.launch {
+                                try {
+                                    val firstQuestionId = questionIds?.firstOrNull()
+                                    addQuestionIsWord = firstQuestionId?.let { questionId ->
+                                        withContext(Dispatchers.IO) {
+                                            onLoadQuestion(questionId)
+                                        }?.isWord ?: error("Question $questionId no longer exists.")
+                                    } ?: false
+                                    questionBeingEdited = null
+                                    questionEditorOpen = true
+                                } catch (error: Exception) {
+                                    fileLoadError = "Could not determine the question type: ${error.message}"
+                                }
+                            }
                         },
+                        enabled = questionIds != null,
                         colors = ButtonDefaults.buttonColors(containerColor = Green),
                     ) { Text("Add") }
-                    if (questions.isEmpty()) {
-                        Text("This file contains no questions.", color = Muted, fontSize = 14.sp)
+                    fileLoadError?.let { error ->
+                        Text(error, color = Coral, fontSize = 12.sp)
                     }
-                    questions.forEach { question ->
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = Paper),
-                            shape = RoundedCornerShape(12.dp),
+                    when {
+                        questionIds == null -> Text("Loading questions...", color = Muted, fontSize = 14.sp)
+                        questionIds?.isEmpty() == true && fileLoadError == null ->
+                            Text("This file contains no questions.", color = Muted, fontSize = 14.sp)
+                    }
+                    questionIds?.takeIf { it.isNotEmpty() }?.let { ids ->
+                        LazyColumn(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
-                                    questionBeingEdited = question
-                                    questionEditorOpen = true
-                                },
+                                .heightIn(max = 420.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Text(question.prompt, color = Ink, fontSize = 14.sp)
-                                Text(question.translation, color = Muted, fontSize = 13.sp)
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        "Frequency ${question.frequency} · Errors ${question.errorCount} · ${question.cefr}",
-                                        color = GreenDark,
-                                        fontSize = 12.sp,
-                                    )
-                                    TextButton(onClick = {
+                            items(ids, key = { "$refreshKey:$it" }) { questionId ->
+                                AssetDictionaryQuestionRow(
+                                    questionId = questionId,
+                                    refreshKey = refreshKey,
+                                    onLoadQuestion = onLoadQuestion,
+                                    onEdit = { question ->
                                         questionBeingEdited = question
                                         questionEditorOpen = true
-                                    }) { Text("Edit") }
-                                }
+                                    },
+                                )
                             }
                         }
                     }
@@ -3305,7 +3299,7 @@ private fun AssetDictionaryScreen(
             }
         }
         if (questionEditorOpen) {
-            val isWord = assetQuestions[file.assetPath]?.firstOrNull()?.isWord == true
+            val isWord = questionBeingEdited?.isWord ?: addQuestionIsWord
             DictionaryQuestionDialog(
                 question = questionBeingEdited,
                 isWord = isWord,
@@ -3323,10 +3317,65 @@ private fun AssetDictionaryScreen(
                         frequency,
                         isWord,
                     )
-                    if (saved) questionEditorOpen = false
+                    if (saved) {
+                        questionEditorOpen = false
+                        refreshKey += 1
+                    }
                     saved
                 },
             )
+        }
+    }
+}
+
+@Composable
+private fun AssetDictionaryQuestionRow(
+    questionId: Long,
+    refreshKey: Int,
+    onLoadQuestion: (Long) -> Phrase?,
+    onEdit: (Phrase) -> Unit,
+) {
+    var question by remember(questionId, refreshKey) { mutableStateOf<Phrase?>(null) }
+    var loadError by remember(questionId, refreshKey) { mutableStateOf<String?>(null) }
+    LaunchedEffect(questionId, refreshKey) {
+        try {
+            question = withContext(Dispatchers.IO) {
+                onLoadQuestion(questionId)
+            } ?: error("Question $questionId no longer exists.")
+        } catch (error: Exception) {
+            loadError = "Could not load question $questionId: ${error.message}"
+        }
+    }
+    val loadedQuestion = question
+    when {
+        loadError != null -> Text(loadError.orEmpty(), color = Coral, fontSize = 12.sp)
+        loadedQuestion == null -> Text("Loading question...", color = Muted, fontSize = 13.sp)
+        else -> Card(
+            colors = CardDefaults.cardColors(containerColor = Paper),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onEdit(loadedQuestion) },
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(loadedQuestion.prompt, color = Ink, fontSize = 14.sp)
+                Text(loadedQuestion.translation, color = Muted, fontSize = 13.sp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Frequency ${loadedQuestion.frequency} · Errors ${loadedQuestion.errorCount} · ${loadedQuestion.cefr}",
+                        color = GreenDark,
+                        fontSize = 12.sp,
+                    )
+                    TextButton(onClick = { onEdit(loadedQuestion) }) { Text("Edit") }
+                }
+            }
         }
     }
 }
