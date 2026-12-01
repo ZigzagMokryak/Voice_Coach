@@ -201,6 +201,7 @@ class PhraseTest {
 
     @Test
     fun workOnMistakesStartsAtUniqueQuestionThresholdButNotDuringItsRounds() {
+        assertFalse(shouldStartWorkOnMistakes(false, 100, 0))
         assertFalse(shouldStartWorkOnMistakes(false, 0, 1))
         assertTrue(shouldStartWorkOnMistakes(false, 1, 1))
         assertFalse(shouldStartWorkOnMistakes(false, 1, 2))

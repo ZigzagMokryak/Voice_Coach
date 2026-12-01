@@ -109,9 +109,9 @@ private const val RECOGNITION_COMPLETE_SILENCE_STEP_MILLIS = 500L
 private const val DEFAULT_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS = 10
 private val dictionaryAssetImportLock = Any()
 private const val MAX_ERROR_INCREMENT = 10
-private const val DEFAULT_MISTAKE_REPETITIONS = 0
+private const val DEFAULT_MISTAKE_REPETITIONS = 1
 private const val DEFAULT_RUSSIAN_VOICE = "ru-RU-x-rue-network"
-private const val DEFAULT_MISTAKE_QUESTION_THRESHOLD = 5
+private const val DEFAULT_MISTAKE_QUESTION_THRESHOLD = 0
 private const val MAX_MISTAKE_QUESTION_THRESHOLD = 100
 private const val PRIMARY_LANGUAGE_CODE = "RU"
 private val COMMON_ENGLISH_RECOGNITION_LANGUAGES = listOf(
@@ -607,12 +607,12 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private fun loadSavedMistakeThreshold() {
         val saved = getPreferences(MODE_PRIVATE)
             .getInt(WORK_ON_MISTAKES_THRESHOLD_KEY, DEFAULT_MISTAKE_QUESTION_THRESHOLD)
-            .coerceIn(1, MAX_MISTAKE_QUESTION_THRESHOLD)
+            .coerceIn(0, MAX_MISTAKE_QUESTION_THRESHOLD)
         uiState = uiState.copy(workOnMistakeThreshold = saved)
     }
 
     private fun saveMistakeThreshold(value: Int) {
-        val bounded = value.coerceIn(1, MAX_MISTAKE_QUESTION_THRESHOLD)
+        val bounded = value.coerceIn(0, MAX_MISTAKE_QUESTION_THRESHOLD)
         getPreferences(MODE_PRIVATE).edit().putInt(WORK_ON_MISTAKES_THRESHOLD_KEY, bounded).apply()
         updateState { copy(workOnMistakeThreshold = bounded) }
     }
@@ -2497,13 +2497,13 @@ private fun VoicePracticeScreen(
                         )
                     }
                     Slider(
-                        value = state.recognitionCompleteSilenceHalfSeconds.toFloat(),
-                        onValueChange = { onRecognitionSilenceChange(it.roundToInt()) },
-                        valueRange = 0f..MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS.toFloat(),
-                        steps = MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS - 1,
+                        value = (state.recognitionCompleteSilenceHalfSeconds / 2).toFloat(),
+                        onValueChange = { onRecognitionSilenceChange(it.roundToInt() * 2) },
+                        valueRange = 0f..10f,
+                        steps = 9,
                     )
                     Text(
-                        "Passed to Android as the complete-silence length (0–10 sec, 0.5-sec steps).",
+                        "Passed to Android as the complete-silence length (0–10 sec, 1-sec steps).",
                         color = Muted,
                         fontSize = 11.sp,
                         lineHeight = 16.sp,
@@ -2539,8 +2539,8 @@ private fun VoicePracticeScreen(
                     Slider(
                         value = state.workOnMistakeThreshold.toFloat(),
                         onValueChange = { onMistakeThresholdChange(it.roundToInt()) },
-                        valueRange = 1f..MAX_MISTAKE_QUESTION_THRESHOLD.toFloat(),
-                        steps = MAX_MISTAKE_QUESTION_THRESHOLD - 2,
+                        valueRange = 0f..MAX_MISTAKE_QUESTION_THRESHOLD.toFloat(),
+                        steps = MAX_MISTAKE_QUESTION_THRESHOLD - 1,
                         track = { sliderState ->
                             SliderDefaults.Track(
                                 sliderState = sliderState,
@@ -2549,7 +2549,7 @@ private fun VoicePracticeScreen(
                                     val logicalFraction =
                                         if (layoutDirection == LayoutDirection.Ltr) fraction else 1f - fraction
                                     val tickValue =
-                                        (1f + logicalFraction * (MAX_MISTAKE_QUESTION_THRESHOLD - 1)).roundToInt()
+                                        (logicalFraction * MAX_MISTAKE_QUESTION_THRESHOLD).roundToInt()
                                     if (tickValue % 10 == 0) {
                                         drawCircle(color, radius = 2.dp.toPx(), center = offset)
                                     }
@@ -2558,7 +2558,7 @@ private fun VoicePracticeScreen(
                         },
                     )
                     Text(
-                        "In the first practice iteration, switch when moving to the next question after this many different questions have been answered incorrectly. You can retry the current question first. Later work-on-mistakes rounds ignore this threshold and continue until no mistakes remain.",
+                        "Set to 0 to disable work on mistakes. Otherwise, in the first practice iteration, switch when moving to the next question after this many different questions have been answered incorrectly. You can retry the current question first. Later work-on-mistakes rounds ignore this threshold and continue until no mistakes remain.",
                         color = Muted,
                         fontSize = 11.sp,
                         lineHeight = 16.sp,

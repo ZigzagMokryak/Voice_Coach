@@ -55,8 +55,9 @@ fun shouldStartWorkOnMistakes(
     threshold: Int,
     repetitions: Int = 1,
 ): Boolean = repetitions > 0 &&
+    threshold > 0 &&
     !isWorkingOnMistakes &&
-    uniqueMistakeCount >= threshold.coerceAtLeast(1)
+    uniqueMistakeCount >= threshold
 
 fun repeatQuestionsForWorkOnMistakes(questions: List<Phrase>, repetitions: Int): List<Phrase> =
     if (repetitions <= 0) emptyList() else questions.flatMap { question -> List(repetitions) { question } }
