@@ -104,7 +104,7 @@ private val Coral = Color(0xFFC85C47)
 private val Line = Color(0xFFDCE3DC)
 private const val DEFAULT_RECOGNITION_LANGUAGE = "en-US"
 private const val DEFAULT_PRIMARY_RECOGNITION_LANGUAGE = "ru-RU"
-private const val MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS = 10
+private const val MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS = 20
 private const val RECOGNITION_COMPLETE_SILENCE_STEP_MILLIS = 500L
 private const val DEFAULT_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS = 10
 private val dictionaryAssetImportLock = Any()
@@ -2503,7 +2503,7 @@ private fun VoicePracticeScreen(
                         steps = MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS - 1,
                     )
                     Text(
-                        "Passed to Android as the complete-silence length (0–5 sec, 0.5-sec steps).",
+                        "Passed to Android as the complete-silence length (0–10 sec, 0.5-sec steps).",
                         color = Muted,
                         fontSize = 11.sp,
                         lineHeight = 16.sp,
