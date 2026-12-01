@@ -23,6 +23,7 @@ import android.speech.tts.UtteranceProgressListener
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -83,6 +84,11 @@ import java.util.UUID
 import kotlin.math.roundToInt
 import android.util.Log
 import androidx.compose.foundation.text.selection.SelectionContainer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 
 private val Paper = Color(0xFFF4F6F1)
@@ -97,6 +103,9 @@ private const val DEFAULT_PRIMARY_RECOGNITION_LANGUAGE = "ru-RU"
 private const val MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS = 10
 private const val RECOGNITION_COMPLETE_SILENCE_STEP_MILLIS = 500L
 private const val DEFAULT_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS = 10
+// Increment when the bundled dictionary assets change.
+private const val DICTIONARY_ASSET_CONTENT_VERSION = 1
+private val dictionaryAssetImportLock = Any()
 private const val DEFAULT_ERROR_INCREMENT = 1
 private const val MAX_ERROR_INCREMENT = 10
 private const val DEFAULT_MISTAKE_REPETITIONS = 5
@@ -129,6 +138,17 @@ private data class PendingSpeech(
     val onFinished: (() -> Unit)?,
 )
 
+private data class LoadedAssetDictionaries(
+    val hierarchy: List<HierarchyNode>,
+    val studyRecognitionLanguages: Map<String, String>,
+    val directions: Map<String, Boolean>,
+    val assetQuestions: Map<String, List<Phrase>>,
+    val phraseQuestions: List<Phrase>,
+    val wordQuestions: List<Phrase>,
+    val sourceText: String,
+    val loadStatus: String,
+)
+
 private data class PracticeUiState(
     val sourceText: String = "",
     val phrases: List<Phrase> = emptyList(),
@@ -139,7 +159,7 @@ private data class PracticeUiState(
     val isPaused: Boolean = false,
     val feedback: String = "Choose Start to begin.",
     val recognitionStatus: String = "",
-    val loadStatus: String = "Loading sample...",
+    val loadStatus: String = "Loading dictionaries...",
     val firstTryRating: FirstTryRating = FirstTryRating(),
     val reveal: AnswerReveal? = null,
     val russianVoices: List<String> = emptyList(),
@@ -234,6 +254,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private var utteranceId: String? = null
     private var speechContinuation: (() -> Unit)? = null
     private var practiceServiceStarted = false
+    private var assetLoadJob: Job? = null
+    private var closeDatabaseAfterAssetLoad = false
     private lateinit var practiceDatabase: PracticeDatabase
     private var currentSessionId: Long? = null
     private var lastCompletedSessionId: Long? = null
@@ -247,6 +269,33 @@ class MainActivity : androidx.activity.ComponentActivity() {
         else updateState {
             copy(recognitionStatus = "Allow microphone access in Android settings to speak your translation.")
         }
+    }
+
+    private fun isTransientRecognitionSupportError(error: Int): Boolean = when (error) {
+        SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT,
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS,
+        -> false
+        else -> true
+    }
+
+    private fun recognitionSupportErrorName(error: Int): String = when (error) {
+        SpeechRecognizer.ERROR_AUDIO -> "audio error"
+        SpeechRecognizer.ERROR_CLIENT -> "client error"
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "insufficient permissions"
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> "language not supported"
+        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "language unavailable"
+        SpeechRecognizer.ERROR_NETWORK -> "network error"
+        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "network timeout"
+        SpeechRecognizer.ERROR_NO_MATCH -> "no match"
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "recognizer busy"
+        SpeechRecognizer.ERROR_SERVER -> "server error"
+        SpeechRecognizer.ERROR_SERVER_DISCONNECTED -> "server disconnected"
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "speech timeout"
+        SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> "too many requests"
+        SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT -> "support check not supported"
+        else -> "speech service error"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -265,7 +314,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
         loadSavedSegmentedRecognition()
         loadSavedRecognitionCompleteSilence()
         initializeSpeech()
-        loadAssetDictionaries()
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(
                 primary = Green,
@@ -308,10 +356,11 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 }
             }
         }
+        loadAssetDictionaries()
     }
 
     private fun initializeSpeech() {
-        if (ensureSpeechRecognizer(forceOnline = true)) loadRecognitionLanguages()
+        if (ensureSpeechRecognizer()) loadRecognitionLanguages()
 
         textToSpeech = TextToSpeech(this) { result ->
             mainHandler.post {
@@ -349,15 +398,15 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
     }
 
-    private fun ensureSpeechRecognizer(forceOnline: Boolean = false): Boolean {
-        val useOnDevice = uiState.offlineRecognitionEnabled && !forceOnline
+    private fun ensureSpeechRecognizer(): Boolean {
+        val useOnDevice = uiState.offlineRecognitionEnabled
         val wasActive = uiState.isActive
         if (speechRecognizer != null && speechRecognizerIsOnDevice == useOnDevice) return true
         speechRecognizer?.destroy()
         speechRecognizer = null
         speechRecognizerIsOnDevice = null
         val recognizerAvailable = if (useOnDevice) {
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+            isOnDeviceRecognizerAvailable()
         } else {
             SpeechRecognizer.isRecognitionAvailable(this)
         }
@@ -466,7 +515,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun isOnDeviceRecognizerAvailable(): Boolean =
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            SpeechRecognizer.isOnDeviceRecognitionAvailable(this)
 
     private fun offlineRecognitionStatus(
         language: String,
@@ -481,7 +531,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         !recognizerAvailable ->
             "On-device speech recognition is unavailable on this device."
         supportCheckFailed ->
-            "Could not verify installed offline languages. Check the Android speech service or turn off Offline recognition."
+            "Could not verify installed offline languages. Check the Android speech service."
         !supportChecked ->
             "Checking installed on-device languages..."
         isOnDeviceLanguageAvailable(language, installedLanguages) ->
@@ -577,7 +627,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         updateState { copy(workOnMistakeThreshold = bounded) }
     }
 
-    private fun loadRecognitionLanguages() {
+    private fun loadRecognitionLanguages(retryTransientFailure: Boolean = true) {
         val recognizer = speechRecognizer ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val checkId = ++recognitionSupportCheckId
@@ -612,16 +662,33 @@ class MainActivity : androidx.activity.ComponentActivity() {
                         override fun onError(error: Int) {
                             if (checkId != recognitionSupportCheckId) return
                             finishRecognitionSupportCheck()
+                            Log.e(
+                                "SpeechRecognition",
+                                "checkRecognitionSupport failed: ${recognitionSupportErrorName(error)} ($error), " +
+                                    "onDevice=$speechRecognizerIsOnDevice",
+                            )
+                            if (retryTransientFailure && isTransientRecognitionSupportError(error)) {
+                                loadRecognitionLanguages(retryTransientFailure = false)
+                                return
+                            }
                             setRecognitionLanguages(
                                 COMMON_RECOGNITION_LANGUAGES,
                                 emptySet(),
                                 supportChecked = true,
                                 supportCheckFailed = true,
                             )
+                            updateState {
+                                copy(
+                                    offlineRecognitionStatus =
+                                        "Could not verify installed offline languages: " +
+                                            "${recognitionSupportErrorName(error)} ($error).",
+                                )
+                            }
                         }
                     },
                 )
-            } catch (_: UnsupportedOperationException) {
+            } catch (error: UnsupportedOperationException) {
+                Log.e("SpeechRecognition", "checkRecognitionSupport is unsupported by the speech service.", error)
                 finishRecognitionSupportCheck()
                 setRecognitionLanguages(
                     COMMON_RECOGNITION_LANGUAGES,
@@ -629,7 +696,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
                     supportChecked = true,
                     supportCheckFailed = true,
                 )
-            } catch (_: RuntimeException) {
+            } catch (error: RuntimeException) {
+                Log.e("SpeechRecognition", "Could not request recognition support.", error)
                 finishRecognitionSupportCheck()
                 setRecognitionLanguages(
                     COMMON_RECOGNITION_LANGUAGES,
@@ -794,73 +862,129 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun loadAssetDictionaries() {
-        runCatching {
-            val storedSelection = getPreferences(MODE_PRIVATE)
-                .getStringSet(SELECTED_ASSET_PATHS_KEY, null)
-                ?.toSet()
-            val fileTree = buildAssetHierarchyTree(assets)
+        val recognitionLanguages = uiState.recognitionLanguages
+        assetLoadJob = lifecycleScope.launch {
+            try {
+                val loaded = withContext(Dispatchers.IO) {
+                    loadAssetDictionariesFromAssets(recognitionLanguages)
+                }
+                if (!isDestroyed) {
+                    updateState {
+                        copy(
+                            assetHierarchy = loaded.hierarchy,
+                            selectedStudyRecognitionLanguages = loaded.studyRecognitionLanguages,
+                            directionReversedByAssetPath = loaded.directions,
+                            assetQuestions = loaded.assetQuestions,
+                            phrases = loaded.phraseQuestions,
+                            wordQuestions = loaded.wordQuestions,
+                            sourceText = loaded.sourceText,
+                            loadStatus = loaded.loadStatus,
+                        )
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (!isDestroyed) {
+                    val message = "Could not load asset dictionaries: ${error.message}"
+                    updateState {
+                        copy(
+                            dictionaryStatus = message,
+                            loadStatus = message,
+                        )
+                    }
+                }
+            } finally {
+                if (closeDatabaseAfterAssetLoad) practiceDatabase.close()
+            }
+        }
+    }
 
-            Log.d("SpeechVG_Assets", "Assets tree: ${allAssetFiles(fileTree).map { it.assetPath }}")
+    private fun loadAssetDictionariesFromAssets(
+        recognitionLanguages: List<String>,
+    ): LoadedAssetDictionaries = synchronized(dictionaryAssetImportLock) {
+        loadAssetDictionariesFromAssetsLocked(recognitionLanguages)
+    }
 
-            val initialSelection = storedSelection?.let { restrictSelectionToOneLanguage(it) }
-                ?: defaultAssetSelection(fileTree)
-            val parsedFiles = allAssetFiles(fileTree)
-                .filter { isDictionaryAsset(it.name) }
-                .associate { file ->
+    private fun loadAssetDictionariesFromAssetsLocked(
+        recognitionLanguages: List<String>,
+    ): LoadedAssetDictionaries {
+        val preferences = getPreferences(MODE_PRIVATE)
+        val startTime = android.os.SystemClock.elapsedRealtime()
+        val storedSelection = preferences.getStringSet(SELECTED_ASSET_PATHS_KEY, null)?.toSet()
+        val fileTree = buildAssetHierarchyTree(assets)
+        val dictionaryFiles = allAssetFiles(fileTree).filter { isDictionaryAsset(it.name) }
+        Log.d("SpeechVG_Assets", "Assets tree: ${dictionaryFiles.map { it.assetPath }}")
+
+        val initialSelection = storedSelection?.let { restrictSelectionToOneLanguage(it) }
+            ?: defaultAssetSelection(fileTree)
+        val hierarchy = practiceDatabase.syncHierarchyTree(
+            applyAssetSelection(fileTree, initialSelection),
+        )
+        val studyRecognitionLanguages = dictionaryLanguageFolders(hierarchy).associate { folder ->
+            val languageCode = folder.name.uppercase(Locale.US)
+            languageCode to (
+                preferences.getString(studyRecognitionPreferenceKey(languageCode), null)
+                    ?.takeIf { it in recognitionLanguagesFor(languageCode, recognitionLanguages) }
+                    ?: defaultRecognitionLanguage(languageCode)
+                )
+        }
+        val directions = allAssetFiles(hierarchy).associate { file ->
+            file.assetPath to preferences.getBoolean(directionPreferenceKey(file.assetPath), false)
+        }
+        val importedVersion = preferences.getInt(DICTIONARY_ASSET_CONTENT_VERSION_KEY, 0)
+        val hasLegacyCachedAssets = importedVersion == 0 && allAssetFiles(hierarchy)
+            .filter { isDictionaryAsset(it.name) }
+            .all { file ->
+                val hierarchyId = file.id ?: error("Hierarchy ID was not created for ${file.assetPath}.")
+                practiceDatabase.hasQuestionsForHierarchy(hierarchyId)
+            }
+        val shouldImportAssets = importedVersion != DICTIONARY_ASSET_CONTENT_VERSION && !hasLegacyCachedAssets
+        val loadedQuestions = linkedMapOf<String, List<Phrase>>()
+        allAssetFiles(hierarchy)
+            .filter { isDictionaryAsset(it.name) }
+            .forEach { file ->
+                val hierarchyId = file.id ?: error("Hierarchy ID was not created for ${file.assetPath}.")
+                val questions = if (shouldImportAssets) {
                     val content = assets.open(file.assetPath).use { input ->
                         decodeDictionaryAsset(input.readBytes())
                     }
-                    file.assetPath to parseAssetQuestions(file.assetPath, content)
-                }
-            val hierarchy = practiceDatabase.syncHierarchyTree(
-                applyAssetSelection(fileTree, initialSelection),
-            )
-            val studyRecognitionLanguages = dictionaryLanguageFolders(hierarchy).associate { folder ->
-                val languageCode = folder.name.uppercase(Locale.US)
-                languageCode to (
-                    getPreferences(MODE_PRIVATE).getString(
-                        studyRecognitionPreferenceKey(languageCode),
-                        null,
-                    )?.takeIf { it in recognitionLanguagesFor(languageCode, uiState.recognitionLanguages) }
-                        ?: defaultRecognitionLanguage(languageCode)
+                    practiceDatabase.replaceQuestionsForHierarchy(
+                        hierarchyId,
+                        parseAssetQuestions(file.assetPath, content),
                     )
-            }
-            val directions = allAssetFiles(hierarchy).associate { file ->
-                file.assetPath to getPreferences(MODE_PRIVATE)
-                    .getBoolean(directionPreferenceKey(file.assetPath), false)
-            }
-            val loadedQuestions = linkedMapOf<String, List<Phrase>>()
-            allAssetFiles(hierarchy)
-                .filter { isDictionaryAsset(it.name) }
-                .forEach { file ->
-                val hierarchyId = file.id ?: error("Hierarchy ID was not created for ${file.assetPath}.")
-                val questions = practiceDatabase.replaceQuestionsForHierarchy(
-                    hierarchyId,
-                    parsedFiles.getValue(file.assetPath),
-                )
+                } else {
+                    practiceDatabase.loadQuestionsForHierarchy(hierarchyId)
+                }
                 loadedQuestions[file.assetPath] = questions.map {
                     it.copy(assetPath = file.assetPath, hierarchyId = hierarchyId)
                 }
             }
-            updateState {
-                val allQuestions = loadedQuestions.values.flatten()
-                val phraseQuestions = allQuestions.filterNot { it.isWord }
-                copy(
-                    assetHierarchy = hierarchy,
-                    selectedStudyRecognitionLanguages = studyRecognitionLanguages,
-                    directionReversedByAssetPath = directions,
-                    assetQuestions = loadedQuestions,
-                    phrases = phraseQuestions,
-                    wordQuestions = allQuestions.filter { it.isWord },
-                    sourceText = PhraseParser.format(phraseQuestions),
-                    loadStatus = "Loaded ${loadedQuestions.values.sumOf { it.size }} questions from ${loadedQuestions.size} asset files.",
-                )
-            }
-        }.onFailure { error ->
-            updateState {
-                copy(dictionaryStatus = "Could not load asset dictionaries: ${error.message}")
-            }
+
+        if (importedVersion != DICTIONARY_ASSET_CONTENT_VERSION) {
+            preferences.edit()
+                .putInt(DICTIONARY_ASSET_CONTENT_VERSION_KEY, DICTIONARY_ASSET_CONTENT_VERSION)
+                .apply()
         }
+
+        val allQuestions = loadedQuestions.values.flatten()
+        val phraseQuestions = allQuestions.filterNot { it.isWord }
+        val elapsedMillis = android.os.SystemClock.elapsedRealtime() - startTime
+        Log.i(
+            "SpeechVG_Assets",
+            "Loaded ${allQuestions.size} questions from ${loadedQuestions.size} files " +
+                "in ${elapsedMillis}ms; importedAssets=$shouldImportAssets",
+        )
+        return LoadedAssetDictionaries(
+            hierarchy = hierarchy,
+            studyRecognitionLanguages = studyRecognitionLanguages,
+            directions = directions,
+            assetQuestions = loadedQuestions,
+            phraseQuestions = phraseQuestions,
+            wordQuestions = allQuestions.filter { it.isWord },
+            sourceText = PhraseParser.format(phraseQuestions),
+            loadStatus = "Loaded ${allQuestions.size} questions from ${loadedQuestions.size} asset files.",
+        )
     }
 
     private fun saveAssetHierarchySelection(nodes: List<HierarchyNode>) {
@@ -1294,6 +1418,10 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
                 completeSilenceMillis,
             )
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                completeSilenceMillis,
+            )
             putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, uiState.segmentedRecognitionEnabled)
         }
         try {
@@ -1352,7 +1480,9 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 "SpeechRecognition",
                 "Recognition failed: code=$error, language=${uiState.currentAnswerRecognitionLanguage}, " +
                     "onDevice=$speechRecognizerIsOnDevice, segmented=${uiState.segmentedRecognitionEnabled}, " +
-                    "wasListening=$isListening, awaitingResult=$awaitingRecognitionResult",
+                    "speechStarted=${speechStartedAtElapsedRealtime != null}, " +
+                    "partialResultCount=${latestPartialResults.size}, wasListening=$isListening, " +
+                    "awaitingResult=$awaitingRecognitionResult",
             )
             isListening = false
             awaitingRecognitionResult = false
@@ -1598,10 +1728,11 @@ class MainActivity : androidx.activity.ComponentActivity() {
             !isOnDeviceRecognizerAvailable() ->
                 "On-device speech recognition is unavailable on this device. Turn off Offline recognition to continue."
             uiState.recognitionSupportCheckFailed ->
-                "Could not verify installed offline languages. Check the Android speech service or turn off Offline recognition."
+                "Could not verify installed offline languages. Check the Android speech service."
             !uiState.recognitionSupportChecked ->
                 "Still checking installed offline languages. Try again in a moment."
-            !isOnDeviceLanguageAvailable(language, uiState.installedOnDeviceLanguages) ->
+            uiState.recognitionSupportChecked &&
+                !isOnDeviceLanguageAvailable(language, uiState.installedOnDeviceLanguages) ->
                 "No offline speech pack for $language is installed. Download it in Android language or speech settings, or turn off Offline recognition."
             else -> null
         }
@@ -2077,7 +2208,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
         speechRecognizer = null
         textToSpeech?.shutdown()
         textToSpeech = null
-        practiceDatabase.close()
+        val activeAssetLoad = assetLoadJob
+        if (activeAssetLoad?.isActive == true) {
+            closeDatabaseAfterAssetLoad = true
+            activeAssetLoad.cancel()
+        } else {
+            practiceDatabase.close()
+        }
         super.onDestroy()
     }
 
@@ -2098,6 +2235,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         private const val SEGMENTED_RECOGNITION_KEY = "voicePractice.segmentedRecognition"
         private const val RECOGNITION_COMPLETE_SILENCE_KEY = "voicePractice.recognitionCompleteSilenceHalfSeconds"
         private const val LEGACY_RECOGNITION_SILENCE_KEY = "voicePractice.answerCheckDelayHalfSeconds"
+        private const val DICTIONARY_ASSET_CONTENT_VERSION_KEY = "voicePractice.dictionaryAssetContentVersion"
         private const val ERROR_INCREMENT_KEY = "voicePractice.errorIncrement"
         private const val WORK_ON_MISTAKES_REPETITIONS_KEY = "voicePractice.workOnMistakesRepetitions"
         private const val WORK_ON_MISTAKES_THRESHOLD_KEY = "voicePractice.workOnMistakesThreshold"
@@ -2559,6 +2697,17 @@ private fun VoicePracticeScreen(
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
                     )
+                    if (
+                        state.loadStatus.startsWith("Loading dictionaries") ||
+                        state.loadStatus.startsWith("Could not load asset dictionaries")
+                    ) {
+                        Text(
+                            state.loadStatus,
+                            color = if (state.loadStatus.startsWith("Could not")) Coral else Muted,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                        )
+                    }
                     if (state.recognitionStatus.isNotBlank()) {
                         Text(state.recognitionStatus, color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
                     }

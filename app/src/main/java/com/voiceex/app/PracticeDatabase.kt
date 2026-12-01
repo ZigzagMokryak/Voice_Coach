@@ -372,24 +372,51 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
         return questions
     }
 
+    fun hasQuestionsForHierarchy(hierarchyId: Long): Boolean =
+        readableDatabase.query(
+            "QUESTIONS",
+            arrayOf("ID"),
+            "ACTIVE = 1 AND HIERARHY_ID = ?",
+            arrayOf(hierarchyId.toString()),
+            null,
+            null,
+            null,
+            "1",
+        ).use { it.moveToFirst() }
+
     fun replaceQuestionsForHierarchy(hierarchyId: Long, questions: List<Phrase>): List<Phrase> {
         val db = writableDatabase
-        val result = mutableListOf<Phrase>()
         db.beginTransaction()
         try {
+            val hasExistingQuestions = db.query(
+                "QUESTIONS",
+                arrayOf("ID"),
+                "HIERARHY_ID = ?",
+                arrayOf(hierarchyId.toString()),
+                null,
+                null,
+                null,
+                "1",
+            ).use { it.moveToFirst() }
             db.execSQL("UPDATE QUESTIONS SET ACTIVE = 0 WHERE HIERARHY_ID = ?", arrayOf(hierarchyId))
+            val insertedIds = mutableMapOf<Pair<String, Boolean>, Long>()
             questions.forEach { phrase ->
-                val existing = db.query(
-                    "QUESTIONS",
-                    arrayOf("ID"),
-                    "QTEXT = ? AND IS_WORD = ? AND HIERARHY_ID = ?",
-                    arrayOf(phrase.prompt, if (phrase.isWord) "1" else "0", hierarchyId.toString()),
-                    null,
-                    null,
-                    "ID",
-                    "1",
-                ).use { cursor ->
-                    if (cursor.moveToFirst()) cursor.getLong(0) else null
+                val key = phrase.prompt to phrase.isWord
+                val existing = if (hasExistingQuestions) {
+                    db.query(
+                        "QUESTIONS",
+                        arrayOf("ID"),
+                        "QTEXT = ? AND IS_WORD = ? AND HIERARHY_ID = ?",
+                        arrayOf(phrase.prompt, if (phrase.isWord) "1" else "0", hierarchyId.toString()),
+                        null,
+                        null,
+                        "ID",
+                        "1",
+                    ).use { cursor ->
+                        if (cursor.moveToFirst()) cursor.getLong(0) else null
+                    }
+                } else {
+                    insertedIds[key]
                 }
                 val values = ContentValues().apply {
                     put("QTEXT", phrase.prompt)
@@ -402,12 +429,13 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
                     put("FREQUENCY", phrase.frequency)
                 }
                 val questionId = if (existing == null) {
-                    db.insertOrThrow("QUESTIONS", null, values)
+                    db.insertOrThrow("QUESTIONS", null, values).also { insertedId ->
+                        if (!hasExistingQuestions) insertedIds[key] = insertedId
+                    }
                 } else {
                     db.update("QUESTIONS", values, "ID = ?", arrayOf(existing.toString()))
                     existing
                 }
-                result += phrase.copy(questionId = questionId, hierarchyId = hierarchyId)
             }
             db.setTransactionSuccessful()
         } finally {
