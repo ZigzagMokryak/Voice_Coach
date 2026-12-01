@@ -97,7 +97,7 @@ private const val DEFAULT_PRIMARY_RECOGNITION_LANGUAGE = "ru-RU"
 private const val MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS = 10
 private const val RECOGNITION_COMPLETE_SILENCE_STEP_MILLIS = 500L
 private const val DEFAULT_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS = 10
-private const val DEFAULT_ERROR_INCREMENT = 5
+private const val DEFAULT_ERROR_INCREMENT = 1
 private const val MAX_ERROR_INCREMENT = 10
 private const val DEFAULT_MISTAKE_REPETITIONS = 5
 private const val DEFAULT_MISTAKE_QUESTION_THRESHOLD = 5
@@ -451,8 +451,9 @@ class MainActivity : androidx.activity.ComponentActivity() {
         val preferences = getPreferences(MODE_PRIVATE)
         val savedHalfSeconds = preferences.getInt(
             RECOGNITION_COMPLETE_SILENCE_KEY,
-            preferences.getInt(LEGACY_RECOGNITION_SILENCE_KEY, DEFAULT_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS),
+            DEFAULT_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS,
         ).coerceIn(0, MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS)
+        preferences.edit().remove(LEGACY_RECOGNITION_SILENCE_KEY).apply()
         uiState = uiState.copy(recognitionCompleteSilenceHalfSeconds = savedHalfSeconds)
     }
 
@@ -460,7 +461,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
         val bounded = halfSeconds.coerceIn(0, MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS)
         getPreferences(MODE_PRIVATE).edit()
             .putInt(RECOGNITION_COMPLETE_SILENCE_KEY, bounded)
-            .remove(LEGACY_RECOGNITION_SILENCE_KEY)
             .apply()
         updateState { copy(recognitionCompleteSilenceHalfSeconds = bounded) }
     }
@@ -1283,6 +1283,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
             updateState { copy(recognitionStatus = "Microphone permission is not granted.") }
             return
         }
+        val completeSilenceMillis =
+            recognitionCompleteSilenceMillis(uiState.recognitionCompleteSilenceHalfSeconds)
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
@@ -1290,12 +1292,18 @@ class MainActivity : androidx.activity.ComponentActivity() {
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
-                recognitionCompleteSilenceMillis(uiState.recognitionCompleteSilenceHalfSeconds),
+                completeSilenceMillis,
             )
             putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, uiState.segmentedRecognitionEnabled)
         }
         try {
             val attemptId = ++recognitionAttemptId
+            Log.d(
+                "SpeechRecognition",
+                "startListening: attempt=$attemptId, language=$language, " +
+                    "completeSilenceMillis=$completeSilenceMillis, " +
+                    "segmented=${uiState.segmentedRecognitionEnabled}, onDevice=$speechRecognizerIsOnDevice",
+            )
             speechRecognizer?.setRecognitionListener(createRecognitionListener(attemptId))
             isListening = true
             awaitingRecognitionResult = false
@@ -1308,6 +1316,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun createRecognitionListener(attemptId: Long) = object : RecognitionListener {
+        private var speechStartedAtElapsedRealtime: Long? = null
+
         override fun onReadyForSpeech(params: Bundle?) {
             if (attemptId != recognitionAttemptId) return
             isListening = true
@@ -1316,12 +1326,21 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
         override fun onBeginningOfSpeech() {
             if (attemptId != recognitionAttemptId) return
+            speechStartedAtElapsedRealtime = android.os.SystemClock.elapsedRealtime()
+            Log.d("SpeechRecognition", "onBeginningOfSpeech: attempt=$attemptId")
             updateState { copy(recognitionStatus = "Speech detected. Recognizing the translation...") }
         }
         override fun onRmsChanged(rmsdB: Float) = Unit
         override fun onBufferReceived(buffer: ByteArray?) = Unit
         override fun onEndOfSpeech() {
             if (attemptId != recognitionAttemptId) return
+            val speechDurationMillis = speechStartedAtElapsedRealtime?.let {
+                android.os.SystemClock.elapsedRealtime() - it
+            }
+            Log.d(
+                "SpeechRecognition",
+                "onEndOfSpeech: attempt=$attemptId, speechDurationMillis=$speechDurationMillis",
+            )
             isListening = false
             awaitingRecognitionResult = true
             if (uiState.isActive) updateState { copy(recognitionStatus = "Processing the translation...") }
@@ -1329,6 +1348,12 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
         override fun onError(error: Int) {
             if (!finishRecognitionAttempt(attemptId)) return
+            Log.e(
+                "SpeechRecognition",
+                "Recognition failed: code=$error, language=${uiState.currentAnswerRecognitionLanguage}, " +
+                    "onDevice=$speechRecognizerIsOnDevice, segmented=${uiState.segmentedRecognitionEnabled}, " +
+                    "wasListening=$isListening, awaitingResult=$awaitingRecognitionResult",
+            )
             isListening = false
             awaitingRecognitionResult = false
             if (!uiState.isActive) return
@@ -1341,20 +1366,21 @@ class MainActivity : androidx.activity.ComponentActivity() {
                     if (uiState.offlineRecognitionEnabled) {
                         "The on-device recognizer reported a network error. No online recognition was used."
                     } else {
-                        "Speech recognition network error (code $error). Check the connection and press Resume."
+                        "Speech recognition network error. Check the connection and press Resume."
                     }
                 SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
                     "The service does not support ${uiState.currentAnswerRecognitionLanguage}. Choose another recognition language or install its speech pack."
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
-                    "Speech service is busy (error $error). Press Resume to try again."
+                    "Speech service is busy. Press Resume to try again."
                 else ->
-                    "Speech recognition failed (error $error). Press Resume to try again."
+                    "Speech recognition failed. Press Resume to try again."
             }
-            reportRecognitionFailure(message)
+            reportRecognitionFailure("$message (Android recognition error $error).")
         }
 
         override fun onResults(results: Bundle?) {
             if (!finishRecognitionAttempt(attemptId)) return
+            Log.d("SpeechRecognition", "onResults: attempt=$attemptId")
             isListening = false
             awaitingRecognitionResult = false
             val finalAlternatives = results
