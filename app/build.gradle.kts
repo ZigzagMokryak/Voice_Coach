@@ -33,6 +33,12 @@ android {
         compose = true
     }
 
+    buildTypes {
+        getByName("release") {
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
