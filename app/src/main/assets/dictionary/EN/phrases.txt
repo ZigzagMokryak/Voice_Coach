@@ -6,7 +6,7 @@
 Земля вращается вокруг Солнца. | The Earth goes around the Sun.
 Я обычно встаю в 7 часов утра. | I usually get up at 7 o'clock in the morning.| I usually get up at 7:00 in the morning.
 Магазины закрываются в 6 вечера. | The shops close at 6 p.m. | The shops close at 6:00 p.m.
-Вода кипит при 100 градусах Цельсия. | Water boils at 100 degrees Celsius. | Water boils at 100 ° C.
+Вода кипит при 100 градусах Цельсия. | Water boils at 100 degrees Celsius. | Water boils at 100° C.
 Мой брат живет в Лондоне. | My brother lives in London.
 Она не часто пьет кофе. | She doesn't drink coffee very often.
 Что означает это слово? | What does this word mean?
@@ -65,7 +65,7 @@
 Если пойдет дождь, мы останемся дома. | If it rains, we will stay at home.
 Если бы у меня было много денег, я бы путешествовал вокруг света. | If I had a lot of money, I would travel around the world.
 Если бы я знал об этом вчера, я бы помог тебе. | If I had known about it yesterday, I would have helped you.
-Если нагреть воду до 100 градусов, она закипит. | If you heat water to 100 degrees, it boils.
+Если нагреть воду до 100 градусов, она закипит. | If you heat water to 100 degrees, it boils. | If you heat water to 100°, it boils.
 Я бы хотел, чтобы сейчас было лето. | I wish it were summer now.
 Жаль, что я не купил тот билет. | I wish I had bought that ticket.
 Тебе следовало послушать моего совета. | You should have listened to my advice.
@@ -81,7 +81,6 @@
 Справочное письмо лежало между локтем Майи и чашкой остывшего чая. | The reference letter lay between Maya’s elbow and a cup of cold tea.
 Дождь заставил улицу выглядеть как незаконченная картина. | Rain made the street look like an unfinished painting.
 Разложил её детали на чистой ткани. | Arranged its parts on a clean cloth.
-Ей нравились такие колледжи. | Colleges like that.
 Его отсутствие также навредило её бизнесу. | His absences had also harmed her business.
 Клиент четверга, вероятно, больше не вернётся. | Thursday’s customer would probably never return.
 Он до сих пор использует свои практические навыки и знания студии. | He still uses his practical skill and knowledge of the studio.
