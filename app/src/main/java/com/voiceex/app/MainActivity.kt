@@ -3522,7 +3522,7 @@ internal fun recognitionCompleteSilenceMillis(halfSecondSteps: Int): Long =
 
 internal fun selectedRussianVoiceName(savedVoice: String?, availableVoices: List<String>): String =
     savedVoice?.takeIf { it in availableVoices }
-        ?: availableVoices.firstOrNull { it == DEFAULT_RUSSIAN_VOICE }
+        ?: availableVoices.firstOrNull { it.equals(DEFAULT_RUSSIAN_VOICE, ignoreCase = true) }
         ?: availableVoices.firstOrNull()
         ?: ""
 

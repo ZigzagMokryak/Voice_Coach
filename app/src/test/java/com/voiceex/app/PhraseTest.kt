@@ -409,22 +409,26 @@ class PhraseTest {
     @Test
     fun russianVoiceDefaultsToRueNetworkWhenAvailable() {
         assertEquals(
-            "ru-RU-x-rue-network",
+            "ru-ru-x-rue-network",
             selectedRussianVoiceName(
                 null,
-                listOf("ru-RU-x-alt1-network", "ru-RU-x-rue-network"),
+                listOf("ru-ru-x-alt1-network", "ru-ru-x-rue-network"),
             ),
         )
         assertEquals(
-            "ru-RU-x-alt1-network",
-            selectedRussianVoiceName(null, listOf("ru-RU-x-alt1-network")),
+            "ru-ru-x-alt1-network",
+            selectedRussianVoiceName(null, listOf("ru-ru-x-alt1-network")),
         )
         assertEquals(
-            "ru-RU-x-alt1-network",
+            "ru-ru-x-alt1-network",
             selectedRussianVoiceName(
-                "ru-RU-x-alt1-network",
-                listOf("ru-RU-x-alt1-network", "ru-RU-x-rue-network"),
+                "ru-ru-x-alt1-network",
+                listOf("ru-ru-x-alt1-network", "ru-ru-x-rue-network"),
             ),
+        )
+        assertEquals(
+            "RU-ru-X-RUE-network",
+            selectedRussianVoiceName(null, listOf("ru-ru-x-alt1-network", "RU-ru-X-RUE-network")),
         )
     }
 
