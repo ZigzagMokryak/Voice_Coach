@@ -104,7 +104,7 @@ private const val MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS = 10
 private const val RECOGNITION_COMPLETE_SILENCE_STEP_MILLIS = 500L
 private const val DEFAULT_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS = 10
 // Increment when the bundled dictionary assets change.
-private const val DICTIONARY_ASSET_CONTENT_VERSION = 1
+private const val DICTIONARY_ASSET_CONTENT_VERSION = 2
 private val dictionaryAssetImportLock = Any()
 private const val DEFAULT_ERROR_INCREMENT = 1
 private const val MAX_ERROR_INCREMENT = 10
@@ -914,6 +914,9 @@ class MainActivity : androidx.activity.ComponentActivity() {
         val storedSelection = preferences.getStringSet(SELECTED_ASSET_PATHS_KEY, null)?.toSet()
         val fileTree = buildAssetHierarchyTree(assets)
         val dictionaryFiles = allAssetFiles(fileTree).filter { isDictionaryAsset(it.name) }
+        check(dictionaryFiles.isNotEmpty()) {
+            "No dictionary assets found under app/src/main/assets/dictionary."
+        }
         Log.d("SpeechVG_Assets", "Assets tree: ${dictionaryFiles.map { it.assetPath }}")
 
         val initialSelection = storedSelection?.let { restrictSelectionToOneLanguage(it) }
@@ -932,34 +935,38 @@ class MainActivity : androidx.activity.ComponentActivity() {
         val directions = allAssetFiles(hierarchy).associate { file ->
             file.assetPath to preferences.getBoolean(directionPreferenceKey(file.assetPath), false)
         }
+        val hierarchyDictionaryFiles = allAssetFiles(hierarchy).filter { isDictionaryAsset(it.name) }
+        check(hierarchyDictionaryFiles.isNotEmpty()) {
+            "No dictionary files were found in the synchronized hierarchy."
+        }
+        val hasCompleteCachedAssets = hierarchyDictionaryFiles.all { file ->
+            val hierarchyId = file.id ?: error("Hierarchy ID was not created for ${file.assetPath}.")
+            practiceDatabase.hasQuestionsForHierarchy(hierarchyId)
+        }
         val importedVersion = preferences.getInt(DICTIONARY_ASSET_CONTENT_VERSION_KEY, 0)
-        val hasLegacyCachedAssets = importedVersion == 0 && allAssetFiles(hierarchy)
-            .filter { isDictionaryAsset(it.name) }
-            .all { file ->
-                val hierarchyId = file.id ?: error("Hierarchy ID was not created for ${file.assetPath}.")
-                practiceDatabase.hasQuestionsForHierarchy(hierarchyId)
-            }
-        val shouldImportAssets = importedVersion != DICTIONARY_ASSET_CONTENT_VERSION && !hasLegacyCachedAssets
+        val shouldImportAssets = shouldImportDictionaryAssets(
+            importedVersion = importedVersion,
+            contentVersion = DICTIONARY_ASSET_CONTENT_VERSION,
+            hasCompleteCachedAssets = hasCompleteCachedAssets,
+        )
         val loadedQuestions = linkedMapOf<String, List<Phrase>>()
-        allAssetFiles(hierarchy)
-            .filter { isDictionaryAsset(it.name) }
-            .forEach { file ->
-                val hierarchyId = file.id ?: error("Hierarchy ID was not created for ${file.assetPath}.")
-                val questions = if (shouldImportAssets) {
-                    val content = assets.open(file.assetPath).use { input ->
-                        decodeDictionaryAsset(input.readBytes())
-                    }
-                    practiceDatabase.replaceQuestionsForHierarchy(
-                        hierarchyId,
-                        parseAssetQuestions(file.assetPath, content),
-                    )
-                } else {
-                    practiceDatabase.loadQuestionsForHierarchy(hierarchyId)
+        hierarchyDictionaryFiles.forEach { file ->
+            val hierarchyId = file.id ?: error("Hierarchy ID was not created for ${file.assetPath}.")
+            val questions = if (shouldImportAssets) {
+                val content = assets.open(file.assetPath).use { input ->
+                    decodeDictionaryAsset(input.readBytes())
                 }
-                loadedQuestions[file.assetPath] = questions.map {
-                    it.copy(assetPath = file.assetPath, hierarchyId = hierarchyId)
-                }
+                practiceDatabase.replaceQuestionsForHierarchy(
+                    hierarchyId,
+                    parseAssetQuestions(file.assetPath, content),
+                )
+            } else {
+                practiceDatabase.loadQuestionsForHierarchy(hierarchyId)
             }
+            loadedQuestions[file.assetPath] = questions.map {
+                it.copy(assetPath = file.assetPath, hierarchyId = hierarchyId)
+            }
+        }
 
         if (importedVersion != DICTIONARY_ASSET_CONTENT_VERSION) {
             preferences.edit()
@@ -2927,6 +2934,14 @@ private fun buildAssetHierarchyTree(
 
 private fun isDictionaryAsset(name: String): Boolean =
     name.endsWith(".txt", ignoreCase = true) || name.endsWith(".csv", ignoreCase = true)
+
+internal fun shouldImportDictionaryAssets(
+    importedVersion: Int,
+    contentVersion: Int,
+    hasCompleteCachedAssets: Boolean,
+): Boolean =
+    !hasCompleteCachedAssets ||
+        (importedVersion != 0 && importedVersion != contentVersion)
 
 private fun allAssetFiles(nodes: List<HierarchyNode>): List<HierarchyNode> =
     nodes.flatMap { node -> if (node.isFile) listOf(node) else allAssetFiles(node.children) }
