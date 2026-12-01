@@ -112,7 +112,8 @@ private const val DICTIONARY_ASSET_CONTENT_VERSION = 2
 private val dictionaryAssetImportLock = Any()
 private const val DEFAULT_ERROR_INCREMENT = 1
 private const val MAX_ERROR_INCREMENT = 10
-private const val DEFAULT_MISTAKE_REPETITIONS = 5
+private const val DEFAULT_MISTAKE_REPETITIONS = 0
+private const val DEFAULT_RUSSIAN_VOICE = "ru-RU-x-rue-network"
 private const val DEFAULT_MISTAKE_QUESTION_THRESHOLD = 5
 private const val MAX_MISTAKE_QUESTION_THRESHOLD = 100
 private const val PRIMARY_LANGUAGE_CODE = "RU"
@@ -186,7 +187,7 @@ private data class PracticeUiState(
     val voiceStatus: String = "Loading voices...",
     val recognitionCompleteSilenceHalfSeconds: Int = DEFAULT_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS,
     val errorIncrement: Int = DEFAULT_ERROR_INCREMENT,
-    val workOnMistakeRepetitions: Int = 5,
+    val workOnMistakeRepetitions: Int = DEFAULT_MISTAKE_REPETITIONS,
     val workOnMistakeThreshold: Int = DEFAULT_MISTAKE_QUESTION_THRESHOLD,
     val directionReversedByAssetPath: Map<String, Boolean> = emptyMap(),
     val workOnMistakesAvailable: Boolean = false,
@@ -593,7 +594,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         val hasSavedValue = preferences.contains(WORK_ON_MISTAKES_REPETITIONS_KEY)
         val saved = preferences.getInt(
             WORK_ON_MISTAKES_REPETITIONS_KEY,
-            preferences.getInt(ERROR_INCREMENT_KEY, DEFAULT_MISTAKE_REPETITIONS),
+            DEFAULT_MISTAKE_REPETITIONS,
         )
             .coerceIn(0, MAX_ERROR_INCREMENT)
         Log.i(
@@ -1021,7 +1022,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         val savedEnglish = loadSavedVoice(preferences, ENGLISH_VOICE_KEY, LEGACY_ENGLISH_VOICE_KEY)
         val russianNames = (russian.map { it.name } + listOfNotNull(savedRussian)).distinct()
         val englishNames = (english.map { it.name } + listOfNotNull(savedEnglish)).distinct()
-        val selectedRussian = savedRussian ?: russian.firstOrNull()?.name.orEmpty()
+        val selectedRussian = selectedRussianVoiceName(savedRussian, russianNames)
         val selectedEnglish = savedEnglish ?: english.firstOrNull()?.name.orEmpty()
         val voicesByLanguage = voices
             .groupBy { it.locale.language.uppercase(Locale.US) }
@@ -3541,6 +3542,12 @@ private fun formatHistoryDate(timestamp: Long, pattern: String): String =
 internal fun recognitionCompleteSilenceMillis(halfSecondSteps: Int): Long =
     halfSecondSteps.coerceIn(0, MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS) *
         RECOGNITION_COMPLETE_SILENCE_STEP_MILLIS
+
+internal fun selectedRussianVoiceName(savedVoice: String?, availableVoices: List<String>): String =
+    savedVoice?.takeIf { it in availableVoices }
+        ?: availableVoices.firstOrNull { it == DEFAULT_RUSSIAN_VOICE }
+        ?: availableVoices.firstOrNull()
+        ?: ""
 
 internal fun recognitionResultsForFinalCallback(
     finalAlternatives: List<String>,

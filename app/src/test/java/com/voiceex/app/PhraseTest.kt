@@ -403,6 +403,28 @@ class PhraseTest {
     }
 
     @Test
+    fun russianVoiceDefaultsToRueNetworkWhenAvailable() {
+        assertEquals(
+            "ru-RU-x-rue-network",
+            selectedRussianVoiceName(
+                null,
+                listOf("ru-RU-x-alt1-network", "ru-RU-x-rue-network"),
+            ),
+        )
+        assertEquals(
+            "ru-RU-x-alt1-network",
+            selectedRussianVoiceName(null, listOf("ru-RU-x-alt1-network")),
+        )
+        assertEquals(
+            "ru-RU-x-alt1-network",
+            selectedRussianVoiceName(
+                "ru-RU-x-alt1-network",
+                listOf("ru-RU-x-alt1-network", "ru-RU-x-rue-network"),
+            ),
+        )
+    }
+
+    @Test
     fun finalRecognitionCallbackUsesFullResultOrFallsBackToSegments() {
         val segments = listOf(arrayListOf("first"), arrayListOf("second"))
 
