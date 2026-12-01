@@ -146,6 +146,7 @@ private data class LoadedAssetDictionaries(
     val hierarchy: List<HierarchyNode>,
     val studyRecognitionLanguages: Map<String, String>,
     val directions: Map<String, Boolean>,
+    val selectedQuestionCount: Int,
     val loadStatus: String,
 )
 
@@ -162,6 +163,7 @@ private data class PracticeUiState(
     val recognitionStatus: String = "",
     val loadStatus: String = "Loading dictionaries...",
     val dictionariesReady: Boolean = false,
+    val selectedQuestionCount: Int = 0,
     val firstTryRating: FirstTryRating = FirstTryRating(),
     val reveal: AnswerReveal? = null,
     val russianVoices: List<String> = emptyList(),
@@ -864,6 +866,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 assetHierarchy = loaded.hierarchy,
                 selectedStudyRecognitionLanguages = loaded.studyRecognitionLanguages,
                 directionReversedByAssetPath = loaded.directions,
+                selectedQuestionCount = loaded.selectedQuestionCount,
                 loadStatus = loaded.loadStatus,
                 dictionariesReady = true,
             )
@@ -920,18 +923,21 @@ class MainActivity : androidx.activity.ComponentActivity() {
             hasCompleteCachedAssets = hasCompleteCachedAssets,
         )
         var questionCount = 0
+        var selectedQuestionCount = 0
         hierarchyDictionaryFiles.forEach { file ->
             val hierarchyId = file.id ?: error("Hierarchy ID was not created for ${file.assetPath}.")
-            if (shouldImportAssets) {
+            val fileQuestionCount = if (shouldImportAssets) {
                 val content = assets.open(file.assetPath).use { input ->
                     decodeDictionaryAsset(input.readBytes())
                 }
                 val questions = parseAssetQuestions(file.assetPath, content)
                 practiceDatabase.replaceQuestionsForHierarchy(hierarchyId, questions)
-                questionCount += questions.size
+                questions.size
             } else {
-                questionCount += practiceDatabase.countQuestionsForHierarchy(hierarchyId)
+                practiceDatabase.countQuestionsForHierarchy(hierarchyId)
             }
+            questionCount += fileQuestionCount
+            if (file.selected) selectedQuestionCount += fileQuestionCount
         }
 
         if (importedVersion != DICTIONARY_ASSET_CONTENT_VERSION) {
@@ -950,12 +956,18 @@ class MainActivity : androidx.activity.ComponentActivity() {
             hierarchy = hierarchy,
             studyRecognitionLanguages = studyRecognitionLanguages,
             directions = directions,
+            selectedQuestionCount = selectedQuestionCount,
             loadStatus = "Dictionary assets are ready: $questionCount questions in ${hierarchyDictionaryFiles.size} files.",
         )
     }
 
     private fun saveAssetHierarchySelection(nodes: List<HierarchyNode>) {
         val selectedPaths = selectedAssetPaths(nodes)
+        val selectedQuestionCount = allAssetFiles(nodes)
+            .filter { it.selected && isDictionaryAsset(it.name) }
+            .sumOf { file ->
+                file.id?.let(practiceDatabase::countQuestionsForHierarchy) ?: 0
+            }
         getPreferences(MODE_PRIVATE).edit()
             .putStringSet(SELECTED_ASSET_PATHS_KEY, selectedPaths)
             .apply()
@@ -972,6 +984,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         updateState {
             copy(
                 assetHierarchy = nodes,
+                selectedQuestionCount = selectedQuestionCount,
                 selectedRecognitionLanguage = recognitionLanguage,
             )
         }
@@ -1474,6 +1487,22 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
         override fun onError(error: Int) {
             if (!finishRecognitionAttempt(attemptId)) return
+            isListening = false
+            awaitingRecognitionResult = false
+            if (error == SpeechRecognizer.ERROR_NO_MATCH) {
+                val retryAfterAttemptId = recognitionAttemptId
+                mainHandler.post {
+                    if (
+                        uiState.isActive &&
+                        recognitionAttemptId == retryAfterAttemptId &&
+                        !isListening &&
+                        !awaitingRecognitionResult
+                    ) {
+                        startListening(uiState.currentAnswerRecognitionLanguage)
+                    }
+                }
+                return
+            }
             Log.e(
                 "SpeechRecognition",
                 "Recognition failed: code=$error, language=${uiState.currentAnswerRecognitionLanguage}, " +
@@ -1482,11 +1511,9 @@ class MainActivity : androidx.activity.ComponentActivity() {
                     "partialResultCount=${latestPartialResults.size}, wasListening=$isListening, " +
                     "awaitingResult=$awaitingRecognitionResult",
             )
-            isListening = false
-            awaitingRecognitionResult = false
             if (!uiState.isActive) return
             val message = when (error) {
-                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
                     "Speech was not recognized. Press Resume to try this question again."
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
                     "Microphone permission is missing. Grant permission and press Resume."
@@ -2595,9 +2622,13 @@ private fun VoicePracticeScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.Bottom,
                     ) {
-                        val questionProgress = state.activeQuestionCount.takeIf { it > 0 }?.let {
-                            "${(state.currentIndex + 1).coerceAtMost(it)} / $it"
-                        } ?: "0"
+                        val questionCount = state.activeQuestionCount.takeIf { it > 0 }
+                            ?: state.selectedQuestionCount
+                        val questionProgress = when {
+                            questionCount <= 0 -> "0"
+                            state.activeQuestionCount <= 0 -> "0 / $questionCount"
+                            else -> "${(state.currentIndex + 1).coerceAtMost(questionCount)} / $questionCount"
+                        }
                         Column(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
