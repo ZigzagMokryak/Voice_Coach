@@ -1430,7 +1430,12 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
                 completeSilenceMillis,
             )
-            putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, uiState.segmentedRecognitionEnabled)
+            if (uiState.segmentedRecognitionEnabled) {
+                putExtra(
+                    RecognizerIntent.EXTRA_SEGMENTED_SESSION,
+                    RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                )
+            }
         }
         try {
             val attemptId = ++recognitionAttemptId
@@ -1461,7 +1466,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
             if (activeRecognitionAttemptId != attemptId) return
             speechStartedAtElapsedRealtime = android.os.SystemClock.elapsedRealtime()
             Log.d("SpeechRecognition", "onBeginningOfSpeech: attempt=$attemptId")
-            updateState { copy(recognitionStatus = "Speech detected. Recognizing the translation...") }
+            updateState { copy(recognitionStatus = "Audio detected. Recognizing the translation...") }
         }
         override fun onRmsChanged(rmsdB: Float) = Unit
         override fun onBufferReceived(buffer: ByteArray?) = Unit
@@ -1479,20 +1484,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
         override fun onError(error: Int) {
             if (!finishRecognitionAttempt(attemptId)) return
-            if (error == SpeechRecognizer.ERROR_NO_MATCH) {
-                val retryAfterAttemptId = recognitionAttemptId
-                Log.d("SpeechRecognition", "Ignoring ERROR_NO_MATCH; retrying current question.")
-                mainHandler.post {
-                    if (
-                        uiState.isActive &&
-                        recognitionAttemptId == retryAfterAttemptId &&
-                        activeRecognitionAttemptId == null
-                    ) {
-                        startListening(uiState.currentAnswerRecognitionLanguage)
-                    }
-                }
-                return
-            }
             Log.e(
                 "SpeechRecognition",
                 "Recognition failed: code=$error, language=${uiState.currentAnswerRecognitionLanguage}, " +
@@ -1501,6 +1492,16 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 "partialResultCount=${latestPartialResults.size}",
             )
             if (!uiState.isActive) return
+            if (error == SpeechRecognizer.ERROR_NO_MATCH) {
+                val message = "Speech recognition error $error. Continuing with the same question."
+                updateState { copy(recognitionStatus = message) }
+                speak(message, uiState.currentAnswerRecognitionLanguage) {
+                    if (uiState.isActive) {
+                        startListening(uiState.currentAnswerRecognitionLanguage)
+                    }
+                }
+                return
+            }
             val message = when (error) {
                 SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
                     "Speech was not recognized. Press Resume to try this question again."
