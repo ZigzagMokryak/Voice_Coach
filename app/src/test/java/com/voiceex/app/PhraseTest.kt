@@ -403,6 +403,21 @@ class PhraseTest {
     }
 
     @Test
+    fun finalRecognitionCallbackUsesFullResultOrFallsBackToSegments() {
+        val segments = listOf(arrayListOf("first"), arrayListOf("second"))
+
+        assertEquals(
+            listOf(arrayListOf("complete answer")),
+            recognitionResultsForFinalCallback(listOf("complete answer"), segments),
+        )
+        assertEquals(
+            segments,
+            recognitionResultsForFinalCallback(emptyList(), segments),
+        )
+        assertTrue(recognitionResultsForFinalCallback(emptyList(), emptyList()).isEmpty())
+    }
+
+    @Test
     fun checksExactInstalledOnDeviceLanguage() {
         assertTrue(isOnDeviceLanguageAvailable("en-US", setOf("en-US", "ru-RU")))
         assertFalse(isOnDeviceLanguageAvailable("en-US", setOf("en-GB", "ru-RU")))
