@@ -23,7 +23,6 @@ import android.speech.tts.UtteranceProgressListener
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.lifecycle.lifecycleScope
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -84,11 +83,6 @@ import java.util.UUID
 import kotlin.math.roundToInt
 import android.util.Log
 import androidx.compose.foundation.text.selection.SelectionContainer
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 
 private val Paper = Color(0xFFF4F6F1)
@@ -147,12 +141,6 @@ private data class LoadedAssetDictionaries(
     val wordQuestions: List<Phrase>,
     val sourceText: String,
     val loadStatus: String,
-)
-
-private data class LoadedAssetHierarchy(
-    val hierarchy: List<HierarchyNode>,
-    val studyRecognitionLanguages: Map<String, String>,
-    val directions: Map<String, Boolean>,
 )
 
 private data class PracticeUiState(
@@ -261,8 +249,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private var utteranceId: String? = null
     private var speechContinuation: (() -> Unit)? = null
     private var practiceServiceStarted = false
-    private var assetLoadJob: Job? = null
-    private var closeDatabaseAfterAssetLoad = false
     private lateinit var practiceDatabase: PracticeDatabase
     private var currentSessionId: Long? = null
     private var lastCompletedSessionId: Long? = null
@@ -320,7 +306,14 @@ class MainActivity : androidx.activity.ComponentActivity() {
         loadSavedOfflineRecognition()
         loadSavedSegmentedRecognition()
         loadSavedRecognitionCompleteSilence()
-        initializeSpeech()
+        val dictionaryLoadError = try {
+            loadAssetDictionaries()
+            null
+        } catch (error: Exception) {
+            Log.e("SpeechVG_Assets", "Could not load asset dictionaries.", error)
+            "Could not load asset dictionaries: ${error.message ?: "unknown error"}"
+        }
+        if (dictionaryLoadError == null) initializeSpeech()
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(
                 primary = Green,
@@ -332,38 +325,48 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 error = Coral,
             )) {
                 Surface(modifier = Modifier.fillMaxSize(), color = Paper) {
-                    VoicePracticeScreen(
-                        state = uiState,
-                        onHierarchyChanged = ::saveAssetHierarchySelection,
-                        onStartPractice = {
-                            when {
-                                uiState.isActive -> pausePractice()
-                                uiState.isPaused -> resumePractice()
-                                uiState.workOnMistakesAvailable -> startWorkOnMistakes(lastCompletedSessionId)
-                                else -> requestMicrophoneAndStart()
-                            }
-                        },
-                        onResetPractice = ::resetPractice,
-                        onImport = ::importPhrases,
-                        onSavePhrases = ::savePhrases,
-                        onChooseRussianVoice = { saveVoice(it, true) },
-                        onChooseRecognitionLanguage = ::savePrimaryRecognitionLanguage,
-                        onChooseStudyVoice = ::saveStudyVoice,
-                        onChooseStudyRecognitionLanguage = ::saveStudyRecognitionLanguage,
-                        onOfflineRecognitionChange = ::saveOfflineRecognition,
-                        onSegmentedRecognitionChange = ::saveSegmentedRecognition,
-                        onRecognitionSilenceChange = ::saveRecognitionCompleteSilence,
-                        onMistakeRepetitionsChange = ::saveMistakeRepetitions,
-                        onMistakeThresholdChange = ::saveMistakeThreshold,
-                        onOpenHistory = ::loadHistory,
-                        onSaveDictionaryQuestion = ::saveDictionaryQuestion,
-                        onToggleDictionaryDirection = ::toggleDictionaryDirection,
-                        onShowHistoryDetails = ::showHistoryDetails,
-                    )
+                    if (dictionaryLoadError == null) {
+                        VoicePracticeScreen(
+                            state = uiState,
+                            onHierarchyChanged = ::saveAssetHierarchySelection,
+                            onStartPractice = {
+                                when {
+                                    uiState.isActive -> pausePractice()
+                                    uiState.isPaused -> resumePractice()
+                                    uiState.workOnMistakesAvailable -> startWorkOnMistakes(lastCompletedSessionId)
+                                    else -> requestMicrophoneAndStart()
+                                }
+                            },
+                            onResetPractice = ::resetPractice,
+                            onImport = ::importPhrases,
+                            onSavePhrases = ::savePhrases,
+                            onChooseRussianVoice = { saveVoice(it, true) },
+                            onChooseRecognitionLanguage = ::savePrimaryRecognitionLanguage,
+                            onChooseStudyVoice = ::saveStudyVoice,
+                            onChooseStudyRecognitionLanguage = ::saveStudyRecognitionLanguage,
+                            onOfflineRecognitionChange = ::saveOfflineRecognition,
+                            onSegmentedRecognitionChange = ::saveSegmentedRecognition,
+                            onRecognitionSilenceChange = ::saveRecognitionCompleteSilence,
+                            onMistakeRepetitionsChange = ::saveMistakeRepetitions,
+                            onMistakeThresholdChange = ::saveMistakeThreshold,
+                            onOpenHistory = ::loadHistory,
+                            onSaveDictionaryQuestion = ::saveDictionaryQuestion,
+                            onToggleDictionaryDirection = ::toggleDictionaryDirection,
+                            onShowHistoryDetails = ::showHistoryDetails,
+                        )
+                    } else {
+                        Column(
+                            modifier = Modifier.fillMaxSize().padding(24.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text("Dictionary loading failed.", color = Coral, fontSize = 20.sp)
+                            Text(dictionaryLoadError, color = Ink, fontSize = 14.sp)
+                        }
+                    }
                 }
             }
         }
-        loadAssetDictionaries()
     }
 
     private fun initializeSpeech() {
@@ -869,67 +872,31 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun loadAssetDictionaries() {
-        val recognitionLanguages = uiState.recognitionLanguages
-        assetLoadJob = lifecycleScope.launch {
-            try {
-                val loaded = withContext(Dispatchers.IO) {
-                    loadAssetDictionariesFromAssets(recognitionLanguages) { prepared ->
-                        runOnUiThread {
-                            if (!isDestroyed) {
-                                updateState {
-                                    copy(
-                                        assetHierarchy = prepared.hierarchy,
-                                        selectedStudyRecognitionLanguages = prepared.studyRecognitionLanguages,
-                                        directionReversedByAssetPath = prepared.directions,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                if (!isDestroyed) {
-                    updateState {
-                        copy(
-                            assetHierarchy = loaded.hierarchy,
-                            selectedStudyRecognitionLanguages = loaded.studyRecognitionLanguages,
-                            directionReversedByAssetPath = loaded.directions,
-                            assetQuestions = loaded.assetQuestions,
-                            phrases = loaded.phraseQuestions,
-                            wordQuestions = loaded.wordQuestions,
-                            sourceText = loaded.sourceText,
-                            loadStatus = loaded.loadStatus,
-                            dictionariesReady = true,
-                        )
-                    }
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                if (!isDestroyed) {
-                    val message = "Could not load asset dictionaries: ${error.message}"
-                    updateState {
-                        copy(
-                            dictionaryStatus = message,
-                            loadStatus = message,
-                        )
-                    }
-                }
-            } finally {
-                if (closeDatabaseAfterAssetLoad) practiceDatabase.close()
-            }
+        val loaded = loadAssetDictionariesFromAssets(uiState.recognitionLanguages)
+        practiceDatabase.createIndexesAfterDictionaryImport()
+        updateState {
+            copy(
+                assetHierarchy = loaded.hierarchy,
+                selectedStudyRecognitionLanguages = loaded.studyRecognitionLanguages,
+                directionReversedByAssetPath = loaded.directions,
+                assetQuestions = loaded.assetQuestions,
+                phrases = loaded.phraseQuestions,
+                wordQuestions = loaded.wordQuestions,
+                sourceText = loaded.sourceText,
+                loadStatus = loaded.loadStatus,
+                dictionariesReady = true,
+            )
         }
     }
 
     private fun loadAssetDictionariesFromAssets(
         recognitionLanguages: List<String>,
-        onHierarchyLoaded: (LoadedAssetHierarchy) -> Unit,
     ): LoadedAssetDictionaries = synchronized(dictionaryAssetImportLock) {
-        loadAssetDictionariesFromAssetsLocked(recognitionLanguages, onHierarchyLoaded)
+        loadAssetDictionariesFromAssetsLocked(recognitionLanguages)
     }
 
     private fun loadAssetDictionariesFromAssetsLocked(
         recognitionLanguages: List<String>,
-        onHierarchyLoaded: (LoadedAssetHierarchy) -> Unit,
     ): LoadedAssetDictionaries {
         val preferences = getPreferences(MODE_PRIVATE)
         val startTime = android.os.SystemClock.elapsedRealtime()
@@ -957,13 +924,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
         val directions = allAssetFiles(hierarchy).associate { file ->
             file.assetPath to preferences.getBoolean(directionPreferenceKey(file.assetPath), false)
         }
-        onHierarchyLoaded(
-            LoadedAssetHierarchy(
-                hierarchy = hierarchy,
-                studyRecognitionLanguages = studyRecognitionLanguages,
-                directions = directions,
-            ),
-        )
         val hierarchyDictionaryFiles = allAssetFiles(hierarchy).filter { isDictionaryAsset(it.name) }
         check(hierarchyDictionaryFiles.isNotEmpty()) {
             "No dictionary files were found in the synchronized hierarchy."
@@ -2244,13 +2204,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         speechRecognizer = null
         textToSpeech?.shutdown()
         textToSpeech = null
-        val activeAssetLoad = assetLoadJob
-        if (activeAssetLoad?.isActive == true) {
-            closeDatabaseAfterAssetLoad = true
-            activeAssetLoad.cancel()
-        } else {
-            practiceDatabase.close()
-        }
+        practiceDatabase.close()
         super.onDestroy()
     }
 

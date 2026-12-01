@@ -93,9 +93,6 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
             )
             """.trimIndent(),
         )
-        db.execSQL("CREATE INDEX INDEX_SESSION_QUESTIONS_SESSION ON SESSION_QUESTIONS(SESSION_ID)")
-        db.execSQL("CREATE INDEX INDEX_QUESTIONS_ACTIVE ON QUESTIONS(ACTIVE, ID)")
-        db.execSQL("CREATE INDEX INDEX_QUESTIONS_TEXT ON QUESTIONS(QTEXT)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -138,6 +135,19 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
         }
         if (oldVersion < 6) {
             migrateFrequencyAndSessionQuestions(db)
+        }
+    }
+
+    fun createIndexesAfterDictionaryImport() {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL("CREATE INDEX IF NOT EXISTS INDEX_SESSION_QUESTIONS_SESSION ON SESSION_QUESTIONS(SESSION_ID)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS INDEX_QUESTIONS_ACTIVE ON QUESTIONS(ACTIVE, ID)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS INDEX_QUESTIONS_TEXT ON QUESTIONS(QTEXT)")
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
     }
 
@@ -702,9 +712,6 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
         db.execSQL("DROP TABLE QUESTIONS")
         db.execSQL("ALTER TABLE QUESTIONS_NEW RENAME TO QUESTIONS")
         db.execSQL("ALTER TABLE SESSION_QUESTIONS_NEW RENAME TO SESSION_QUESTIONS")
-        db.execSQL("CREATE INDEX INDEX_SESSION_QUESTIONS_SESSION ON SESSION_QUESTIONS(SESSION_ID)")
-        db.execSQL("CREATE INDEX INDEX_QUESTIONS_ACTIVE ON QUESTIONS(ACTIVE, ID)")
-        db.execSQL("CREATE INDEX INDEX_QUESTIONS_TEXT ON QUESTIONS(QTEXT)")
     }
 
     private fun migrateWordColumn(db: SQLiteDatabase) {
@@ -755,9 +762,6 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
         db.execSQL("DROP TABLE QUESTIONS")
         db.execSQL("ALTER TABLE QUESTIONS_NEW RENAME TO QUESTIONS")
         db.execSQL("ALTER TABLE SESSION_QUESTIONS_NEW RENAME TO SESSION_QUESTIONS")
-        db.execSQL("CREATE INDEX INDEX_SESSION_QUESTIONS_SESSION ON SESSION_QUESTIONS(SESSION_ID)")
-        db.execSQL("CREATE INDEX INDEX_QUESTIONS_ACTIVE ON QUESTIONS(ACTIVE, ID)")
-        db.execSQL("CREATE INDEX INDEX_QUESTIONS_TEXT ON QUESTIONS(QTEXT)")
     }
 
     companion object {
