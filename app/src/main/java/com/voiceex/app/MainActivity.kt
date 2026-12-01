@@ -107,7 +107,6 @@ private const val DEFAULT_PRIMARY_RECOGNITION_LANGUAGE = "ru-RU"
 private const val MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS = 10
 private const val RECOGNITION_COMPLETE_SILENCE_STEP_MILLIS = 500L
 private const val DEFAULT_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS = 10
-private const val RECOGNITION_FINAL_RESULT_TIMEOUT_MILLIS = 30_000L
 // Increment when the bundled dictionary assets change.
 private const val DICTIONARY_ASSET_CONTENT_VERSION = 2
 private val dictionaryAssetImportLock = Any()
@@ -231,7 +230,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private var isListening = false
     private var awaitingRecognitionResult = false
     private var recognitionAttemptId = 0L
-    private var recognitionResultTimeout: Runnable? = null
     private var recognitionSupportCheckId = 0L
     private var utteranceId: String? = null
     private var speechContinuation: (() -> Unit)? = null
@@ -1484,10 +1482,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
             )
             isListening = false
             awaitingRecognitionResult = true
-            if (uiState.isActive) {
-                updateState { copy(recognitionStatus = "Processing the translation...") }
-                scheduleRecognitionResultTimeout(attemptId)
-            }
+            if (uiState.isActive) updateState { copy(recognitionStatus = "Processing the translation...") }
         }
 
         override fun onError(error: Int) {
@@ -1591,50 +1586,11 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
     private fun finishRecognitionAttempt(attemptId: Long): Boolean {
         if (attemptId != recognitionAttemptId) return false
-        clearRecognitionResultTimeout()
         recognitionAttemptId++
         return true
     }
 
-    private fun scheduleRecognitionResultTimeout(attemptId: Long) {
-        clearRecognitionResultTimeout()
-        val timeout = Runnable {
-            if (
-                attemptId != recognitionAttemptId ||
-                !awaitingRecognitionResult ||
-                !uiState.isActive
-            ) return@Runnable
-
-            recognitionResultTimeout = null
-            Log.w(
-                "SpeechRecognition",
-                "No final result received within ${RECOGNITION_FINAL_RESULT_TIMEOUT_MILLIS}ms; restarting recognizer.",
-            )
-            isListening = false
-            awaitingRecognitionResult = false
-            val retryAttemptId = ++recognitionAttemptId
-            val recognizer = speechRecognizer
-            speechRecognizer = null
-            speechRecognizerIsOnDevice = null
-            recognizer?.cancel()
-            recognizer?.destroy()
-            mainHandler.post {
-                if (retryAttemptId == recognitionAttemptId && uiState.isActive) {
-                    startListening(uiState.currentAnswerRecognitionLanguage)
-                }
-            }
-        }
-        recognitionResultTimeout = timeout
-        mainHandler.postDelayed(timeout, RECOGNITION_FINAL_RESULT_TIMEOUT_MILLIS)
-    }
-
-    private fun clearRecognitionResultTimeout() {
-        recognitionResultTimeout?.let(mainHandler::removeCallbacks)
-        recognitionResultTimeout = null
-    }
-
     private fun reportRecognitionFailure(message: String) {
-        clearRecognitionResultTimeout()
         recognitionAttemptId++
         isListening = false
         awaitingRecognitionResult = false
@@ -2032,7 +1988,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
     private fun cancelRecognition() {
         finishRecognitionSupportCheck()
-        clearRecognitionResultTimeout()
         recognitionAttemptId++
         if (isListening || awaitingRecognitionResult) speechRecognizer?.cancel()
         isListening = false
