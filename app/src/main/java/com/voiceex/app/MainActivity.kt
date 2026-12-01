@@ -107,10 +107,7 @@ private const val DEFAULT_PRIMARY_RECOGNITION_LANGUAGE = "ru-RU"
 private const val MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS = 10
 private const val RECOGNITION_COMPLETE_SILENCE_STEP_MILLIS = 500L
 private const val DEFAULT_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS = 10
-// Increment when the bundled dictionary assets change.
-private const val DICTIONARY_ASSET_CONTENT_VERSION = 2
 private val dictionaryAssetImportLock = Any()
-private const val DEFAULT_ERROR_INCREMENT = 1
 private const val MAX_ERROR_INCREMENT = 10
 private const val DEFAULT_MISTAKE_REPETITIONS = 0
 private const val DEFAULT_RUSSIAN_VOICE = "ru-RU-x-rue-network"
@@ -186,7 +183,6 @@ private data class PracticeUiState(
     val offlineRecognitionStatus: String = "Checking on-device recognition...",
     val voiceStatus: String = "Loading voices...",
     val recognitionCompleteSilenceHalfSeconds: Int = DEFAULT_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS,
-    val errorIncrement: Int = DEFAULT_ERROR_INCREMENT,
     val workOnMistakeRepetitions: Int = DEFAULT_MISTAKE_REPETITIONS,
     val workOnMistakeThreshold: Int = DEFAULT_MISTAKE_QUESTION_THRESHOLD,
     val directionReversedByAssetPath: Map<String, Boolean> = emptyMap(),
@@ -284,7 +280,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
             .remove(FIRST_TRY_ATTEMPTED_KEY)
             .remove(FIRST_TRY_CORRECT_KEY)
             .apply()
-        loadSavedErrorIncrement()
         loadSavedMistakeRepetitions()
         loadSavedMistakeThreshold()
         loadSavedRecognitionLanguage()
@@ -574,19 +569,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
         getPreferences(MODE_PRIVATE).edit().putBoolean(SEGMENTED_RECOGNITION_KEY, enabled).apply()
         if (uiState.isActive) stopPractice()
         updateState { copy(segmentedRecognitionEnabled = enabled) }
-    }
-
-    private fun loadSavedErrorIncrement() {
-        val saved = getPreferences(MODE_PRIVATE)
-            .getInt(ERROR_INCREMENT_KEY, DEFAULT_ERROR_INCREMENT)
-            .coerceIn(0, MAX_ERROR_INCREMENT)
-        uiState = uiState.copy(errorIncrement = saved)
-    }
-
-    private fun saveErrorIncrement(value: Int) {
-        val bounded = value.coerceIn(0, MAX_ERROR_INCREMENT)
-        getPreferences(MODE_PRIVATE).edit().putInt(ERROR_INCREMENT_KEY, bounded).apply()
-        updateState { copy(errorIncrement = bounded) }
     }
 
     private fun loadSavedMistakeRepetitions() {
@@ -904,7 +886,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         Log.d("SpeechVG_Assets", "Assets tree: ${dictionaryFiles.map { it.assetPath }}")
 
         val initialSelection = storedSelection?.let { restrictSelectionToOneLanguage(it) }
-            ?: defaultAssetSelection(fileTree)
+            ?: defaultAssetSelection()
         val hierarchy = practiceDatabase.syncHierarchyTree(
             applyAssetSelection(fileTree, initialSelection),
         )
@@ -923,62 +905,48 @@ class MainActivity : androidx.activity.ComponentActivity() {
         check(hierarchyDictionaryFiles.isNotEmpty()) {
             "No dictionary files were found in the synchronized hierarchy."
         }
-        val hasCompleteCachedAssets = hierarchyDictionaryFiles.all { file ->
-            val hierarchyId = file.id ?: error("Hierarchy ID was not created for ${file.assetPath}.")
-            practiceDatabase.hasQuestionsForHierarchy(hierarchyId)
-        }
-        val importedVersion = preferences.getInt(DICTIONARY_ASSET_CONTENT_VERSION_KEY, 0)
-        val shouldImportAssets = shouldImportDictionaryAssets(
-            importedVersion = importedVersion,
-            contentVersion = DICTIONARY_ASSET_CONTENT_VERSION,
-            hasCompleteCachedAssets = hasCompleteCachedAssets,
-        )
-        var questionCount = 0
         var selectedQuestionCount = 0
-        hierarchyDictionaryFiles.forEach { file ->
+        val selectedFiles = hierarchyDictionaryFiles.filter { it.selected }
+        selectedFiles.forEach { file ->
+            ensureDictionaryFileLoaded(file)
             val hierarchyId = file.id ?: error("Hierarchy ID was not created for ${file.assetPath}.")
-            val fileQuestionCount = if (shouldImportAssets) {
-                val content = assets.open(file.assetPath).use { input ->
-                    decodeDictionaryAsset(input.readBytes())
-                }
-                val questions = parseAssetQuestions(file.assetPath, content)
-                practiceDatabase.replaceQuestionsForHierarchy(hierarchyId, questions)
-                questions.size
-            } else {
-                practiceDatabase.countQuestionsForHierarchy(hierarchyId)
-            }
-            questionCount += fileQuestionCount
-            if (file.selected) selectedQuestionCount += fileQuestionCount
-        }
-
-        if (importedVersion != DICTIONARY_ASSET_CONTENT_VERSION) {
-            preferences.edit()
-                .putInt(DICTIONARY_ASSET_CONTENT_VERSION_KEY, DICTIONARY_ASSET_CONTENT_VERSION)
-                .apply()
+            selectedQuestionCount += practiceDatabase.countQuestionsForHierarchy(hierarchyId)
         }
 
         val elapsedMillis = android.os.SystemClock.elapsedRealtime() - startTime
         Log.i(
             "SpeechVG_Assets",
-            "Verified $questionCount questions in ${hierarchyDictionaryFiles.size} files " +
-                "in ${elapsedMillis}ms; importedAssets=$shouldImportAssets",
+            "Loaded $selectedQuestionCount questions from ${selectedFiles.size} selected files " +
+                "in ${elapsedMillis}ms",
         )
         return LoadedAssetDictionaries(
             hierarchy = hierarchy,
             studyRecognitionLanguages = studyRecognitionLanguages,
             directions = directions,
             selectedQuestionCount = selectedQuestionCount,
-            loadStatus = "Dictionary assets are ready: $questionCount questions in ${hierarchyDictionaryFiles.size} files.",
+            loadStatus = "Loaded $selectedQuestionCount questions from ${selectedFiles.size} selected dictionary files.",
         )
     }
 
     private fun saveAssetHierarchySelection(nodes: List<HierarchyNode>) {
         val selectedPaths = selectedAssetPaths(nodes)
-        val selectedQuestionCount = allAssetFiles(nodes)
-            .filter { it.selected && isDictionaryAsset(it.name) }
-            .sumOf { file ->
-                file.id?.let(practiceDatabase::countQuestionsForHierarchy) ?: 0
+        val selectedFiles = allAssetFiles(nodes).filter { it.selected && isDictionaryAsset(it.name) }
+        var importedNewFile = false
+        val selectedQuestionCount = try {
+            selectedFiles.sumOf { file ->
+                importedNewFile = ensureDictionaryFileLoaded(file) || importedNewFile
+                val hierarchyId = file.id
+                    ?: error("Hierarchy ID was not created for ${file.assetPath}.")
+                practiceDatabase.countQuestionsForHierarchy(hierarchyId)
             }
+        } catch (error: Exception) {
+            Log.e("SpeechVG_Assets", "Could not load selected dictionary files.", error)
+            updateState {
+                copy(loadStatus = "Could not load selected dictionary files: ${error.message ?: "unknown error"}")
+            }
+            return
+        }
+        if (importedNewFile) practiceDatabase.createIndexesAfterDictionaryImport()
         getPreferences(MODE_PRIVATE).edit()
             .putStringSet(SELECTED_ASSET_PATHS_KEY, selectedPaths)
             .apply()
@@ -997,12 +965,28 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 assetHierarchy = nodes,
                 selectedQuestionCount = selectedQuestionCount,
                 selectedRecognitionLanguage = recognitionLanguage,
+                loadStatus = "Loaded $selectedQuestionCount questions from ${selectedFiles.size} selected dictionary files.",
             )
         }
         if (uiState.isActive) {
             cancelRecognition()
             startListening(recognitionLanguage)
         }
+    }
+
+    private fun ensureDictionaryFileLoaded(file: HierarchyNode): Boolean {
+        val hierarchyId = file.id
+            ?: error("Hierarchy ID was not created for ${file.assetPath}.")
+        if (practiceDatabase.hasQuestionsForHierarchy(hierarchyId)) return false
+
+        val content = assets.open(file.assetPath).use { input ->
+            decodeDictionaryAsset(input.readBytes())
+        }
+        val questions = parseAssetQuestions(file.assetPath, content)
+        check(questions.isNotEmpty()) { "No questions found in ${file.assetPath}." }
+        practiceDatabase.replaceQuestionsForHierarchy(hierarchyId, questions)
+        Log.i("SpeechVG_Assets", "Imported ${questions.size} questions from ${file.assetPath}.")
+        return true
     }
 
     private fun loadVoices() {
@@ -1340,9 +1324,11 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 )
             }
         } else {
-            lastCompletedSessionId = sessionId.takeIf { mistakeQuestionIds.isNotEmpty() }
+            val workOnMistakesAvailable =
+                uiState.workOnMistakeRepetitions > 0 && mistakeQuestionIds.isNotEmpty()
+            lastCompletedSessionId = sessionId.takeIf { workOnMistakesAvailable }
             updateState {
-                copy(workOnMistakesAvailable = mistakeQuestionIds.isNotEmpty())
+                copy(workOnMistakesAvailable = workOnMistakesAvailable)
             }
         }
         return false
@@ -1856,7 +1842,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
                             sessionId,
                             questionId,
                             currentSessionQuestionId,
-                            uiState.errorIncrement,
                         )
                     }
                 }
@@ -1892,7 +1877,12 @@ class MainActivity : androidx.activity.ComponentActivity() {
             phrase.questionId?.let { questionId ->
                 currentSessionId?.let { sessionId ->
                     currentSessionQuestionId = recordHistoryChange {
-                        practiceDatabase.recordWrongAnswer(sessionId, questionId, currentSessionQuestionId)
+                        practiceDatabase.recordWrongAnswer(
+                            sessionId,
+                            questionId,
+                            currentSessionQuestionId,
+                            uiState.workOnMistakeRepetitions,
+                        )
                     }
                 }
             }
@@ -2223,8 +2213,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
         private const val SEGMENTED_RECOGNITION_KEY = "voicePractice.segmentedRecognition"
         private const val RECOGNITION_COMPLETE_SILENCE_KEY = "voicePractice.recognitionCompleteSilenceHalfSeconds"
         private const val LEGACY_RECOGNITION_SILENCE_KEY = "voicePractice.answerCheckDelayHalfSeconds"
-        private const val DICTIONARY_ASSET_CONTENT_VERSION_KEY = "voicePractice.dictionaryAssetContentVersion"
-        private const val ERROR_INCREMENT_KEY = "voicePractice.errorIncrement"
         private const val WORK_ON_MISTAKES_REPETITIONS_KEY = "voicePractice.workOnMistakesRepetitions"
         private const val WORK_ON_MISTAKES_THRESHOLD_KEY = "voicePractice.workOnMistakesThreshold"
         private const val SELECTED_ASSET_PATHS_KEY = "voicePractice.selectedAssetPaths"
@@ -2527,7 +2515,7 @@ private fun VoicePracticeScreen(
                         steps = MAX_ERROR_INCREMENT - 1,
                     )
                     Text(
-                        "Each question with errors appears this many times per round. Set to 0 to disable work on mistakes.",
+                        "Each question with errors appears this many times per round. Set to 0 to disable work on mistakes and error-based ordering; incorrect attempts remain in session history.",
                         color = Muted,
                         fontSize = 11.sp,
                         lineHeight = 16.sp,
@@ -2942,14 +2930,6 @@ private fun buildAssetHierarchyTree(
 private fun isDictionaryAsset(name: String): Boolean =
     name.endsWith(".txt", ignoreCase = true) || name.endsWith(".csv", ignoreCase = true)
 
-internal fun shouldImportDictionaryAssets(
-    importedVersion: Int,
-    contentVersion: Int,
-    hasCompleteCachedAssets: Boolean,
-): Boolean =
-    !hasCompleteCachedAssets ||
-        (importedVersion != 0 && importedVersion != contentVersion)
-
 private fun allAssetFiles(nodes: List<HierarchyNode>): List<HierarchyNode> =
     nodes.flatMap { node -> if (node.isFile) listOf(node) else allAssetFiles(node.children) }
 
@@ -2996,13 +2976,10 @@ private fun restrictSelectionToOneLanguage(paths: Set<String>): Set<String> {
     return paths.filterTo(mutableSetOf()) { dictionaryLanguageCode(it) == retainedLanguage }
 }
 
-private fun defaultAssetSelection(nodes: List<HierarchyNode>): Set<String> {
-    val paths = allAssetFilePaths(nodes)
-    val language = paths.mapNotNull(::dictionaryLanguageCode).distinct()
-        .firstOrNull { it == "EN" }
-        ?: paths.mapNotNull(::dictionaryLanguageCode).firstOrNull()
-    return if (language == null) paths else paths.filterTo(mutableSetOf()) { dictionaryLanguageCode(it) == language }
-}
+internal fun defaultAssetSelection(): Set<String> = emptySet()
+
+internal fun errorCountIncrementForMistake(multiplier: Int, firstWrongAttempt: Boolean): Int =
+    if (firstWrongAttempt) multiplier else 0
 
 internal fun selectedAssetPaths(nodes: List<HierarchyNode>): Set<String> =
     allAssetFiles(nodes).filter { it.selected }.mapTo(mutableSetOf()) { it.assetPath }

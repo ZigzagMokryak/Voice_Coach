@@ -471,32 +471,66 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
         writableDatabase.update("SESSIONS", values, "ENDED_AT IS NULL", null)
     }
 
-    fun recordWrongAnswer(sessionId: Long, questionId: Long, sessionQuestionId: Long?): Long {
+    fun recordWrongAnswer(
+        sessionId: Long,
+        questionId: Long,
+        sessionQuestionId: Long?,
+        mistakeMultiplier: Int,
+    ): Long {
+        require(mistakeMultiplier in 0..10) { "Mistake multiplier must be between 0 and 10." }
         val db = writableDatabase
-        if (sessionQuestionId != null) {
-            db.execSQL(
-                "UPDATE SESSION_QUESTIONS SET TIPS_COUNT = TIPS_COUNT + 1 WHERE ID = ? AND SESSION_ID = ?",
-                arrayOf(sessionQuestionId, sessionId),
-            )
-            return sessionQuestionId
+        db.beginTransaction()
+        try {
+            val rowId = if (sessionQuestionId != null) {
+                db.execSQL(
+                    "UPDATE SESSION_QUESTIONS SET TIPS_COUNT = TIPS_COUNT + 1 WHERE ID = ? AND SESSION_ID = ?",
+                    arrayOf(sessionQuestionId, sessionId),
+                )
+                sessionQuestionId
+            } else {
+                val values = ContentValues().apply {
+                    put("SESSION_ID", sessionId)
+                    put("QUESTION_ID", questionId)
+                    put("TIPS_COUNT", 1)
+                }
+                val insertedId = db.insertOrThrow("SESSION_QUESTIONS", null, values)
+                db.execSQL(
+                    "UPDATE QUESTIONS SET ERROR_COUNT = ERROR_COUNT + ? WHERE ID = ?",
+                    arrayOf<Any>(
+                        errorCountIncrementForMistake(mistakeMultiplier, firstWrongAttempt = true),
+                        questionId,
+                    ),
+                )
+                insertedId
+            }
+            db.setTransactionSuccessful()
+            return rowId
+        } finally {
+            db.endTransaction()
         }
-        val values = ContentValues().apply {
-            put("SESSION_ID", sessionId)
-            put("QUESTION_ID", questionId)
-            put("TIPS_COUNT", 1)
-        }
-        return db.insertOrThrow("SESSION_QUESTIONS", null, values)
     }
 
     fun recordCorrectAnswer(
         sessionId: Long,
         questionId: Long,
         sessionQuestionId: Long?,
-        errorIncrement: Int,
     ): Long {
-        require(errorIncrement in 0..10) { "Error increment must be between 0 and 10." }
         val db = writableDatabase
-        val rowId = sessionQuestionId ?: db.insertOrThrow(
+        if (sessionQuestionId != null) {
+            db.query(
+                "SESSION_QUESTIONS",
+                arrayOf("ID"),
+                "ID = ? AND SESSION_ID = ? AND QUESTION_ID = ?",
+                arrayOf(sessionQuestionId.toString(), sessionId.toString(), questionId.toString()),
+                null,
+                null,
+                null,
+            ).use { cursor ->
+                check(cursor.moveToFirst()) { "Session question $sessionQuestionId no longer exists." }
+            }
+            return sessionQuestionId
+        }
+        return db.insertOrThrow(
             "SESSION_QUESTIONS",
             null,
             ContentValues().apply {
@@ -505,24 +539,6 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
                 put("TIPS_COUNT", 0)
             },
         )
-        val tipsCount = db.query(
-            "SESSION_QUESTIONS",
-            arrayOf("TIPS_COUNT"),
-            "ID = ? AND SESSION_ID = ?",
-            arrayOf(rowId.toString(), sessionId.toString()),
-            null,
-            null,
-            null,
-        ).use { cursor ->
-            check(cursor.moveToFirst()) { "Session question $rowId no longer exists." }
-            cursor.getInt(0)
-        }
-        val errorAdjustment = if (tipsCount == 0) -1 else errorIncrement
-        db.execSQL(
-            "UPDATE QUESTIONS SET ERROR_COUNT = MAX(0, ERROR_COUNT + ?) WHERE ID = ?",
-            arrayOf<Any>(errorAdjustment, questionId),
-        )
-        return rowId
     }
 
     fun countMistakenQuestions(sessionId: Long): Int =

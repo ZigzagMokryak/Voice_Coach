@@ -200,14 +200,6 @@ class PhraseTest {
     }
 
     @Test
-    fun reimportsDictionaryWhenCacheIsEmptyOrContentVersionChanges() {
-        assertTrue(shouldImportDictionaryAssets(0, 2, hasCompleteCachedAssets = false))
-        assertTrue(shouldImportDictionaryAssets(1, 2, hasCompleteCachedAssets = true))
-        assertFalse(shouldImportDictionaryAssets(0, 2, hasCompleteCachedAssets = true))
-        assertFalse(shouldImportDictionaryAssets(2, 2, hasCompleteCachedAssets = true))
-    }
-
-    @Test
     fun workOnMistakesStartsAtUniqueQuestionThresholdButNotDuringItsRounds() {
         assertFalse(shouldStartWorkOnMistakes(false, 0, 1))
         assertTrue(shouldStartWorkOnMistakes(false, 1, 1))
@@ -225,6 +217,18 @@ class PhraseTest {
         assertEquals(listOf("A", "A", "A", "B", "B", "B"),
             repeatQuestionsForWorkOnMistakes(questions, 3).map { it.prompt })
         assertTrue(repeatQuestionsForWorkOnMistakes(questions, 0).isEmpty())
+    }
+
+    @Test
+    fun firstWrongAttemptIncrementsErrorCountByMistakeMultiplierOnlyOnce() {
+        assertEquals(3, errorCountIncrementForMistake(multiplier = 3, firstWrongAttempt = true))
+        assertEquals(0, errorCountIncrementForMistake(multiplier = 3, firstWrongAttempt = false))
+        assertEquals(0, errorCountIncrementForMistake(multiplier = 0, firstWrongAttempt = true))
+    }
+
+    @Test
+    fun dictionaryFilesAreUncheckedByDefault() {
+        assertTrue(defaultAssetSelection().isEmpty())
     }
 
     @Test
