@@ -149,6 +149,12 @@ private data class LoadedAssetDictionaries(
     val loadStatus: String,
 )
 
+private data class LoadedAssetHierarchy(
+    val hierarchy: List<HierarchyNode>,
+    val studyRecognitionLanguages: Map<String, String>,
+    val directions: Map<String, Boolean>,
+)
+
 private data class PracticeUiState(
     val sourceText: String = "",
     val phrases: List<Phrase> = emptyList(),
@@ -160,6 +166,7 @@ private data class PracticeUiState(
     val feedback: String = "Choose Start to begin.",
     val recognitionStatus: String = "",
     val loadStatus: String = "Loading dictionaries...",
+    val dictionariesReady: Boolean = false,
     val firstTryRating: FirstTryRating = FirstTryRating(),
     val reveal: AnswerReveal? = null,
     val russianVoices: List<String> = emptyList(),
@@ -866,7 +873,19 @@ class MainActivity : androidx.activity.ComponentActivity() {
         assetLoadJob = lifecycleScope.launch {
             try {
                 val loaded = withContext(Dispatchers.IO) {
-                    loadAssetDictionariesFromAssets(recognitionLanguages)
+                    loadAssetDictionariesFromAssets(recognitionLanguages) { prepared ->
+                        runOnUiThread {
+                            if (!isDestroyed) {
+                                updateState {
+                                    copy(
+                                        assetHierarchy = prepared.hierarchy,
+                                        selectedStudyRecognitionLanguages = prepared.studyRecognitionLanguages,
+                                        directionReversedByAssetPath = prepared.directions,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
                 if (!isDestroyed) {
                     updateState {
@@ -879,6 +898,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
                             wordQuestions = loaded.wordQuestions,
                             sourceText = loaded.sourceText,
                             loadStatus = loaded.loadStatus,
+                            dictionariesReady = true,
                         )
                     }
                 }
@@ -902,12 +922,14 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
     private fun loadAssetDictionariesFromAssets(
         recognitionLanguages: List<String>,
+        onHierarchyLoaded: (LoadedAssetHierarchy) -> Unit,
     ): LoadedAssetDictionaries = synchronized(dictionaryAssetImportLock) {
-        loadAssetDictionariesFromAssetsLocked(recognitionLanguages)
+        loadAssetDictionariesFromAssetsLocked(recognitionLanguages, onHierarchyLoaded)
     }
 
     private fun loadAssetDictionariesFromAssetsLocked(
         recognitionLanguages: List<String>,
+        onHierarchyLoaded: (LoadedAssetHierarchy) -> Unit,
     ): LoadedAssetDictionaries {
         val preferences = getPreferences(MODE_PRIVATE)
         val startTime = android.os.SystemClock.elapsedRealtime()
@@ -935,6 +957,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
         val directions = allAssetFiles(hierarchy).associate { file ->
             file.assetPath to preferences.getBoolean(directionPreferenceKey(file.assetPath), false)
         }
+        onHierarchyLoaded(
+            LoadedAssetHierarchy(
+                hierarchy = hierarchy,
+                studyRecognitionLanguages = studyRecognitionLanguages,
+                directions = directions,
+            ),
+        )
         val hierarchyDictionaryFiles = allAssetFiles(hierarchy).filter { isDictionaryAsset(it.name) }
         check(hierarchyDictionaryFiles.isNotEmpty()) {
             "No dictionary files were found in the synchronized hierarchy."
@@ -2585,7 +2614,7 @@ private fun VoicePracticeScreen(
             AssetDictionaryScreen(
                 assetHierarchy = state.assetHierarchy,
                 assetQuestions = state.assetQuestions,
-                status = state.dictionaryStatus,
+                status = state.dictionaryStatus.ifBlank { state.loadStatus },
                 onHierarchyChanged = onHierarchyChanged,
                 onSaveQuestion = onSaveDictionaryQuestion,
                 onToggleDirection = onToggleDictionaryDirection,
@@ -3056,6 +3085,7 @@ private fun HierarchyTreePicker(
     directionReversedByAssetPath: Map<String, Boolean>,
     primaryLanguageCode: String,
     onToggleDirection: (String) -> Unit,
+    interactionsEnabled: Boolean,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         nodes.forEach { node ->
@@ -3069,6 +3099,7 @@ private fun HierarchyTreePicker(
                 directionReversedByAssetPath = directionReversedByAssetPath,
                 primaryLanguageCode = primaryLanguageCode,
                 onToggleDirection = onToggleDirection,
+                interactionsEnabled = interactionsEnabled,
             )
         }
     }
@@ -3085,6 +3116,7 @@ private fun HierarchyNodeRow(
     directionReversedByAssetPath: Map<String, Boolean>,
     primaryLanguageCode: String,
     onToggleDirection: (String) -> Unit,
+    interactionsEnabled: Boolean,
 ) {
     Column {
         Row(
@@ -3101,7 +3133,7 @@ private fun HierarchyNodeRow(
                 onClick = {
                     onChange(setAssetNodeChecked(rootNodes, node.assetPath, !node.selected))
                 },
-                enabled = allAssetFiles(listOf(node))
+                enabled = interactionsEnabled && allAssetFiles(listOf(node))
                     .mapNotNull { dictionaryLanguageCode(it.assetPath) }.distinct().size <= 1,
             )
             if (node.isFile) dictionaryLanguageCode(node.assetPath)?.let { studyLanguageCode ->
@@ -3110,6 +3142,7 @@ private fun HierarchyNodeRow(
                 val toLanguage = if (reversed) primaryLanguageCode else studyLanguageCode
                 TextButton(
                     onClick = { onToggleDirection(node.assetPath) },
+                    enabled = interactionsEnabled,
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
                 ) {
                     Text("$fromLanguage → $toLanguage", color = GreenDark, fontSize = 10.sp, maxLines = 1)
@@ -3121,7 +3154,9 @@ private fun HierarchyNodeRow(
                 fontSize = 12.sp,
                 modifier = Modifier
                     .weight(1f)
-                    .clickable(enabled = node.isFile || isDictionaryLanguageFolder(node)) {
+                    .clickable(
+                        enabled = interactionsEnabled && (node.isFile || isDictionaryLanguageFolder(node)),
+                    ) {
                         if (node.isFile) onOpenFile(node) else onOpenLanguageFolder(node)
                     },
             )
@@ -3138,6 +3173,7 @@ private fun HierarchyNodeRow(
                     directionReversedByAssetPath,
                     primaryLanguageCode,
                     onToggleDirection,
+                    interactionsEnabled,
                 )
             }
         }
@@ -3183,6 +3219,7 @@ private fun AssetDictionaryScreen(
             directionReversedByAssetPath = state.directionReversedByAssetPath,
             primaryLanguageCode = PRIMARY_LANGUAGE_CODE,
             onToggleDirection = onToggleDirection,
+            interactionsEnabled = state.dictionariesReady,
         )
     }
     openedLanguageFolder?.let { folder ->
