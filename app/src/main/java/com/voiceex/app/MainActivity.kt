@@ -1675,7 +1675,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private fun handleRecognition(alternativesArray: List<ArrayList<String>>) {
         if (!uiState.isActive) return
         if (alternativesArray.isEmpty() || alternativesArray.all { it.isEmpty() }) {
-            reportRecognitionFailure("Speech service returned no transcription. Press Resume to try again.")
+            noMatchRecoveryActive = true
+            startListening(uiState.currentAnswerRecognitionLanguage)
             return
         }
         val languageCode = uiState.studyLanguageCode
