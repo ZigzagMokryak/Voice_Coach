@@ -1541,6 +1541,9 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
 
         override fun onError(error: Int) {
+            if (error == SpeechRecognizer.ERROR_NO_MATCH && uiState.isActive) {
+                noMatchRecoveryActive = true
+            }
             if (!finishRecognitionAttempt(attemptId)) return
             Log.e(
                 "SpeechRecognition",
@@ -1550,7 +1553,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 "partialResultCount=${latestPartialResults.size}",
             )
             if (!uiState.isActive) return
-            if (error == SpeechRecognizer.ERROR_NO_MATCH) noMatchRecoveryActive = true
             if (noMatchRecoveryActive) {
                 startListening(uiState.currentAnswerRecognitionLanguage)
                 return
