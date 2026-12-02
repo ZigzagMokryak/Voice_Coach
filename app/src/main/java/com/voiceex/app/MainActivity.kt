@@ -1623,14 +1623,15 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
         override fun onEndOfSegmentedSession() {
             if (!uiState.segmentedRecognitionEnabled) return
+            if (recognizedSegments.all { it.isEmpty() }) {
+                noMatchRecoveryActive = true
+                Log.d("SpeechVG", "Empty segmented session; waiting for final recognition result.")
+                return
+            }
             if (!finishRecognitionAttempt(attemptId)) return
 
             Log.d("SpeechVG", "Итог: $recognizedSegments")
-            if (recognizedSegments.all { it.isEmpty() } && noMatchRecoveryActive) {
-                startListening(uiState.currentAnswerRecognitionLanguage)
-                return
-            }
-            if (recognizedSegments.any { it.isNotEmpty() }) noMatchRecoveryActive = false
+            noMatchRecoveryActive = false
             handleRecognition(recognizedSegments)
 
             recognizedSegments.clear()
