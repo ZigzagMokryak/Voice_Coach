@@ -1499,8 +1499,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
             )
             if (!uiState.isActive) return
             if (error == SpeechRecognizer.ERROR_NO_MATCH) {
-                updateState { copy(recognitionStatus = "No speech was recognized. Listening again...") }
-                startListening(uiState.currentAnswerRecognitionLanguage)
+                beginPrompt()
                 return
             }
             val message = when (error) {
