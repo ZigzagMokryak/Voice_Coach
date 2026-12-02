@@ -82,6 +82,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import java.util.Locale
 import java.text.SimpleDateFormat
@@ -217,6 +218,7 @@ private data class PracticeUiState(
 
 class MainActivity : androidx.activity.ComponentActivity() {
     private var uiState by mutableStateOf(PracticeUiState())
+    private var dictionaryLoadError by mutableStateOf<String?>(null)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var speechRecognizer: SpeechRecognizer? = null
     private var speechRecognizerIsOnDevice: Boolean? = null
@@ -226,10 +228,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private var pendingSpeech: PendingSpeech? = null
     private var recognitionAttemptId = 0L
     private var activeRecognitionAttemptId: Long? = null
+    private var noMatchRecoveryActive = false
     private var recognitionSupportCheckId = 0L
     private var utteranceId: String? = null
     private var speechContinuation: (() -> Unit)? = null
     private var practiceServiceStarted = false
+    private var dictionaryProgressBarView: ManualProgressBarView? = null
+    private var initialDictionaryLoadStarted = false
     private lateinit var practiceDatabase: PracticeDatabase
     private var currentSessionId: Long? = null
     private var lastCompletedSessionId: Long? = null
@@ -286,14 +291,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
         loadSavedOfflineRecognition()
         loadSavedSegmentedRecognition()
         loadSavedRecognitionCompleteSilence()
-        val dictionaryLoadError = try {
-            loadAssetDictionaries()
-            null
-        } catch (error: Exception) {
-            Log.e("SpeechVG_Assets", "Could not load asset dictionaries.", error)
-            "Could not load asset dictionaries: ${error.message ?: "unknown error"}"
-        }
-        if (dictionaryLoadError == null) initializeSpeech()
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(
                 primary = Green,
@@ -335,6 +332,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
                             onSaveDictionaryQuestion = ::saveDictionaryQuestion,
                             onToggleDictionaryDirection = ::toggleDictionaryDirection,
                             onShowHistoryDetails = ::showHistoryDetails,
+                            onProgressBarViewCreated = { dictionaryProgressBarView = it },
+                            onProgressBarSurfaceReady = ::onProgressBarSurfaceReady,
                         )
                     } else {
                         Column(
@@ -343,12 +342,30 @@ class MainActivity : androidx.activity.ComponentActivity() {
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             Text("Dictionary loading failed.", color = Coral, fontSize = 20.sp)
-                            Text(dictionaryLoadError, color = Ink, fontSize = 14.sp)
+                            Text(dictionaryLoadError.orEmpty(), color = Ink, fontSize = 14.sp)
                         }
                     }
                 }
             }
         }
+    }
+
+    private fun onProgressBarSurfaceReady(view: ManualProgressBarView) {
+        dictionaryProgressBarView = view
+        if (uiState.dictionariesReady || initialDictionaryLoadStarted) return
+        initialDictionaryLoadStarted = true
+        try {
+            loadAssetDictionaries(view::showProgress)
+        } catch (error: Exception) {
+            view.clearProgress()
+            Log.e("SpeechVG_Assets", "Could not load asset dictionaries.", error)
+            val message = "Could not load asset dictionaries: ${error.message ?: "unknown error"}"
+            dictionaryLoadError = message
+            updateState { copy(loadStatus = message) }
+            return
+        }
+        view.clearProgress()
+        initializeSpeech()
     }
 
     private fun initializeSpeech() {
@@ -851,9 +868,12 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
     }
 
-    private fun loadAssetDictionaries() {
-        val loaded = loadAssetDictionariesFromAssets(uiState.recognitionLanguages)
+    private fun loadAssetDictionaries(onProgress: (Float) -> Unit) {
+        onProgress(0.02f)
+        val loaded = loadAssetDictionariesFromAssets(uiState.recognitionLanguages, onProgress)
+        onProgress(0.94f)
         practiceDatabase.createIndexesAfterDictionaryImport()
+        onProgress(1f)
         updateState {
             copy(
                 assetHierarchy = loaded.hierarchy,
@@ -868,21 +888,25 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
     private fun loadAssetDictionariesFromAssets(
         recognitionLanguages: List<String>,
+        onProgress: (Float) -> Unit,
     ): LoadedAssetDictionaries = synchronized(dictionaryAssetImportLock) {
-        loadAssetDictionariesFromAssetsLocked(recognitionLanguages)
+        loadAssetDictionariesFromAssetsLocked(recognitionLanguages, onProgress)
     }
 
     private fun loadAssetDictionariesFromAssetsLocked(
         recognitionLanguages: List<String>,
+        onProgress: (Float) -> Unit,
     ): LoadedAssetDictionaries {
         val preferences = getPreferences(MODE_PRIVATE)
         val startTime = android.os.SystemClock.elapsedRealtime()
         val storedSelection = preferences.getStringSet(SELECTED_ASSET_PATHS_KEY, null)?.toSet()
+        onProgress(0.08f)
         val fileTree = buildAssetHierarchyTree(assets)
         val dictionaryFiles = allAssetFiles(fileTree).filter { isDictionaryAsset(it.name) }
         check(dictionaryFiles.isNotEmpty()) {
             "No dictionary assets found under app/src/main/assets/dictionary."
         }
+        onProgress(0.2f)
         Log.d("SpeechVG_Assets", "Assets tree: ${dictionaryFiles.map { it.assetPath }}")
 
         val initialSelection = storedSelection?.let { restrictSelectionToOneLanguage(it) }
@@ -890,6 +914,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         val hierarchy = practiceDatabase.syncHierarchyTree(
             applyAssetSelection(fileTree, initialSelection),
         )
+        onProgress(0.35f)
         val studyRecognitionLanguages = dictionaryLanguageFolders(hierarchy).associate { folder ->
             val languageCode = folder.name.uppercase(Locale.US)
             languageCode to (
@@ -907,11 +932,14 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
         var selectedQuestionCount = 0
         val selectedFiles = hierarchyDictionaryFiles.filter { it.selected }
-        selectedFiles.forEach { file ->
-            ensureDictionaryFileLoaded(file)
+        selectedFiles.forEachIndexed { index, file ->
+            ensureDictionaryFileLoaded(file) { fileProgress ->
+                onProgress(0.35f + 0.55f * (index + fileProgress) / selectedFiles.size)
+            }
             val hierarchyId = file.id ?: error("Hierarchy ID was not created for ${file.assetPath}.")
             selectedQuestionCount += practiceDatabase.countQuestionsForHierarchy(hierarchyId)
         }
+        if (selectedFiles.isEmpty()) onProgress(0.9f)
 
         val elapsedMillis = android.os.SystemClock.elapsedRealtime() - startTime
         Log.i(
@@ -932,24 +960,39 @@ class MainActivity : androidx.activity.ComponentActivity() {
         val selectedPaths = selectedAssetPaths(nodes)
         val selectedFiles = allAssetFiles(nodes).filter { it.selected && isDictionaryAsset(it.name) }
         var importedNewFile = false
+        val progressView = dictionaryProgressBarView
+        if (selectedFiles.isNotEmpty()) progressView?.showProgress(0.02f)
         val selectedQuestionCount = try {
-            selectedFiles.sumOf { file ->
-                importedNewFile = ensureDictionaryFileLoaded(file) || importedNewFile
+            val count = selectedFiles.mapIndexed { index, file ->
+                val fileProgress: (Float) -> Unit = { progress ->
+                    progressView?.showProgress(
+                        0.05f + 0.82f * (index + progress) / selectedFiles.size,
+                    )
+                    Unit
+                }
+                importedNewFile = ensureDictionaryFileLoaded(file, fileProgress) || importedNewFile
                 val hierarchyId = file.id
                     ?: error("Hierarchy ID was not created for ${file.assetPath}.")
                 practiceDatabase.countQuestionsForHierarchy(hierarchyId)
+            }.sum()
+            if (importedNewFile) {
+                progressView?.showProgress(0.9f)
+                practiceDatabase.createIndexesAfterDictionaryImport()
             }
+            count
         } catch (error: Exception) {
+            progressView?.clearProgress()
             Log.e("SpeechVG_Assets", "Could not load selected dictionary files.", error)
             updateState {
                 copy(loadStatus = "Could not load selected dictionary files: ${error.message ?: "unknown error"}")
             }
             return
         }
-        if (importedNewFile) practiceDatabase.createIndexesAfterDictionaryImport()
+        if (selectedFiles.isNotEmpty()) progressView?.showProgress(1f)
         getPreferences(MODE_PRIVATE).edit()
             .putStringSet(SELECTED_ASSET_PATHS_KEY, selectedPaths)
             .apply()
+        progressView?.clearProgress()
         val languageCode = selectedPaths.firstNotNullOfOrNull(::dictionaryLanguageCode) ?: "EN"
         val preferences = getPreferences(MODE_PRIVATE)
         val recognitionLanguage = preferences.getString(
@@ -974,17 +1017,26 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
     }
 
-    private fun ensureDictionaryFileLoaded(file: HierarchyNode): Boolean {
+    private fun ensureDictionaryFileLoaded(
+        file: HierarchyNode,
+        onProgress: (Float) -> Unit = {},
+    ): Boolean {
         val hierarchyId = file.id
             ?: error("Hierarchy ID was not created for ${file.assetPath}.")
         if (practiceDatabase.hasQuestionsForHierarchy(hierarchyId)) return false
 
+        onProgress(0.05f)
         val content = assets.open(file.assetPath).use { input ->
             decodeDictionaryAsset(input.readBytes())
         }
+        onProgress(0.2f)
         val questions = parseAssetQuestions(file.assetPath, content)
         check(questions.isNotEmpty()) { "No questions found in ${file.assetPath}." }
-        practiceDatabase.replaceQuestionsForHierarchy(hierarchyId, questions)
+        onProgress(0.4f)
+        practiceDatabase.replaceQuestionsForHierarchy(hierarchyId, questions) { progress ->
+            onProgress(0.4f + 0.6f * progress)
+        }
+        onProgress(1f)
         Log.i("SpeechVG_Assets", "Imported ${questions.size} questions from ${file.assetPath}.")
         return true
     }
@@ -1498,8 +1550,9 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 "partialResultCount=${latestPartialResults.size}",
             )
             if (!uiState.isActive) return
-            if (error == SpeechRecognizer.ERROR_NO_MATCH) {
-                beginPrompt()
+            if (error == SpeechRecognizer.ERROR_NO_MATCH) noMatchRecoveryActive = true
+            if (noMatchRecoveryActive) {
+                startListening(uiState.currentAnswerRecognitionLanguage)
                 return
             }
             val message = when (error) {
@@ -1528,12 +1581,18 @@ class MainActivity : androidx.activity.ComponentActivity() {
             val finalAlternatives = results
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 .orEmpty()
+            val recognitionResults = recognitionResultsForFinalCallback(finalAlternatives, recognizedSegments)
+            if (recognitionResults.all { it.isEmpty() } && noMatchRecoveryActive) {
+                startListening(uiState.currentAnswerRecognitionLanguage)
+                return
+            }
+            if (recognitionResults.any { it.isNotEmpty() }) noMatchRecoveryActive = false
             Log.d(
                 "SpeechRecognition",
                 "onResults: attempt=$attemptId, segmented=${uiState.segmentedRecognitionEnabled}, " +
                     "alternatives=${finalAlternatives.size}, segments=${recognizedSegments.size}",
             )
-            handleRecognition(recognitionResultsForFinalCallback(finalAlternatives, recognizedSegments))
+            handleRecognition(recognitionResults)
             recognizedSegments.clear()
             latestPartialResults = emptyList()
         }
@@ -1565,6 +1624,11 @@ class MainActivity : androidx.activity.ComponentActivity() {
             if (!finishRecognitionAttempt(attemptId)) return
 
             Log.d("SpeechVG", "Итог: $recognizedSegments")
+            if (recognizedSegments.all { it.isEmpty() } && noMatchRecoveryActive) {
+                startListening(uiState.currentAnswerRecognitionLanguage)
+                return
+            }
+            if (recognizedSegments.any { it.isNotEmpty() }) noMatchRecoveryActive = false
             handleRecognition(recognizedSegments)
 
             recognizedSegments.clear()
@@ -1580,6 +1644,16 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun reportRecognitionFailure(message: String) {
+        if (noMatchRecoveryActive) {
+            updateState {
+                copy(
+                    isActive = true,
+                    isPaused = false,
+                    recognitionStatus = message,
+                )
+            }
+            return
+        }
         recognitionAttemptId++
         activeRecognitionAttemptId = null
         speechRecognizer?.destroy()
@@ -1980,6 +2054,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun cancelRecognition() {
+        noMatchRecoveryActive = false
         finishRecognitionSupportCheck()
         val hadActiveAttempt = activeRecognitionAttemptId != null
         recognitionAttemptId++
@@ -2245,6 +2320,8 @@ private fun VoicePracticeScreen(
     onSaveDictionaryQuestion: (String, Long, Long?, String, String, String, Int, Boolean) -> Boolean,
     onToggleDictionaryDirection: (String) -> Unit,
     onShowHistoryDetails: (Long, Boolean) -> Unit,
+    onProgressBarViewCreated: (ManualProgressBarView) -> Unit,
+    onProgressBarSurfaceReady: (ManualProgressBarView) -> Unit,
 ) {
     var editorOpen by remember { mutableStateOf(false) }
     var editorContent by remember(state.sourceText) { mutableStateOf(state.sourceText) }
@@ -2582,6 +2659,8 @@ private fun VoicePracticeScreen(
                 state = state,
                 onChooseStudyVoice = onChooseStudyVoice,
                 onChooseStudyRecognitionLanguage = onChooseStudyRecognitionLanguage,
+                onProgressBarViewCreated = onProgressBarViewCreated,
+                onProgressBarSurfaceReady = onProgressBarSurfaceReady,
             )
         } else if (historyOpen) {
             if (historyDetailOpen) {
@@ -2702,6 +2781,13 @@ private fun VoicePracticeScreen(
                         state.loadStatus.startsWith("Loading dictionaries") ||
                         state.loadStatus.startsWith("Could not load asset dictionaries")
                     ) {
+                        if (!state.dictionariesReady) {
+                            ManualProgressIndicator(
+                                modifier = Modifier.fillMaxWidth(),
+                                onViewCreated = onProgressBarViewCreated,
+                                onSurfaceReady = onProgressBarSurfaceReady,
+                            )
+                        }
                         Text(
                             state.loadStatus,
                             color = if (state.loadStatus.startsWith("Could not")) Coral else Muted,
@@ -3141,6 +3227,24 @@ private fun HierarchyNodeRow(
 }
 
 @Composable
+private fun ManualProgressIndicator(
+    modifier: Modifier,
+    onViewCreated: (ManualProgressBarView) -> Unit,
+    onSurfaceReady: (ManualProgressBarView) -> Unit,
+) {
+    AndroidView(
+        factory = { context ->
+            ManualProgressBarView(context).also { view ->
+                view.onSurfaceReady = { onSurfaceReady(view) }
+                onViewCreated(view)
+            }
+        },
+        update = onViewCreated,
+        modifier = modifier.height(4.dp),
+    )
+}
+
+@Composable
 private fun AssetDictionaryScreen(
     assetHierarchy: List<HierarchyNode>,
     status: String,
@@ -3152,6 +3256,8 @@ private fun AssetDictionaryScreen(
     state: PracticeUiState,
     onChooseStudyVoice: (String, String) -> Unit,
     onChooseStudyRecognitionLanguage: (String, String) -> Unit,
+    onProgressBarViewCreated: (ManualProgressBarView) -> Unit,
+    onProgressBarSurfaceReady: (ManualProgressBarView) -> Unit,
 ) {
     var openedFile by remember { mutableStateOf<HierarchyNode?>(null) }
     var openedLanguageFolder by remember { mutableStateOf<HierarchyNode?>(null) }
@@ -3165,6 +3271,11 @@ private fun AssetDictionaryScreen(
             color = Muted,
             fontSize = 13.sp,
             lineHeight = 19.sp,
+        )
+        ManualProgressIndicator(
+            modifier = Modifier.fillMaxWidth(),
+            onViewCreated = onProgressBarViewCreated,
+            onSurfaceReady = onProgressBarSurfaceReady,
         )
         if (status.isNotBlank()) {
             Text(

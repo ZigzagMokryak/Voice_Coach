@@ -398,7 +398,11 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
             "1",
         ).use { it.moveToFirst() }
 
-    fun replaceQuestionsForHierarchy(hierarchyId: Long, questions: List<Phrase>) {
+    fun replaceQuestionsForHierarchy(
+        hierarchyId: Long,
+        questions: List<Phrase>,
+        onProgress: (Float) -> Unit = {},
+    ) {
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -414,7 +418,8 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
             ).use { it.moveToFirst() }
             db.execSQL("UPDATE QUESTIONS SET ACTIVE = 0 WHERE HIERARHY_ID = ?", arrayOf(hierarchyId))
             val insertedIds = mutableMapOf<Pair<String, Boolean>, Long>()
-            questions.forEach { phrase ->
+            val progressInterval = maxOf(1, questions.size / 100)
+            questions.forEachIndexed { index, phrase ->
                 val key = phrase.prompt to phrase.isWord
                 val existing = if (hasExistingQuestions) {
                     db.query(
@@ -448,6 +453,9 @@ class PracticeDatabase(context: Context) : SQLiteOpenHelper(
                     }
                 } else {
                     db.update("QUESTIONS", values, "ID = ?", arrayOf(existing.toString()))
+                }
+                if ((index + 1) % progressInterval == 0 || index == questions.lastIndex) {
+                    onProgress((index + 1).toFloat() / questions.size)
                 }
             }
             db.setTransactionSuccessful()
