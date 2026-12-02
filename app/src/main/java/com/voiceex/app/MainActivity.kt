@@ -105,7 +105,7 @@ private val Line = Color(0xFFDCE3DC)
 private const val DEFAULT_RECOGNITION_LANGUAGE = "en-US"
 private const val DEFAULT_PRIMARY_RECOGNITION_LANGUAGE = "ru-RU"
 private const val MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS = 20
-private const val RECOGNITION_COMPLETE_SILENCE_STEP_MILLIS = 500L
+private const val RECOGNITION_COMPLETE_SILENCE_STEP_MILLIS = 500
 private const val DEFAULT_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS = 10
 private val dictionaryAssetImportLock = Any()
 private const val MAX_ERROR_INCREMENT = 10
@@ -1439,7 +1439,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 )
                 putExtra(
                     RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
-                    1000L,
+                    1000,
                 )
             }
         }
@@ -1499,13 +1499,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
             )
             if (!uiState.isActive) return
             if (error == SpeechRecognizer.ERROR_NO_MATCH) {
-                val message = "Speech recognition error $error. Continuing with the same question."
-                updateState { copy(recognitionStatus = message) }
-                speak(message, uiState.currentAnswerRecognitionLanguage) {
-                    if (uiState.isActive) {
-                        startListening(uiState.currentAnswerRecognitionLanguage)
-                    }
-                }
+                updateState { copy(recognitionStatus = "No speech was recognized. Listening again...") }
+                startListening(uiState.currentAnswerRecognitionLanguage)
                 return
             }
             val message = when (error) {
@@ -3530,7 +3525,7 @@ private fun HistoryCell(text: String, width: androidx.compose.ui.unit.Dp, header
 private fun formatHistoryDate(timestamp: Long, pattern: String): String =
     SimpleDateFormat(pattern, Locale.getDefault()).format(Date(timestamp))
 
-internal fun recognitionCompleteSilenceMillis(halfSecondSteps: Int): Long =
+internal fun recognitionCompleteSilenceMillis(halfSecondSteps: Int): Int =
     halfSecondSteps.coerceIn(0, MAX_RECOGNITION_COMPLETE_SILENCE_HALF_SECONDS) *
         RECOGNITION_COMPLETE_SILENCE_STEP_MILLIS
 
