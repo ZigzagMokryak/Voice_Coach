@@ -3291,7 +3291,10 @@ private fun AssetDictionaryScreen(
                         Text(error, color = Coral, fontSize = 12.sp)
                     }
                     when {
-                        questionIds == null -> Text("Loading questions...", color = Muted, fontSize = 14.sp)
+                        questionIds == null && fileLoadError == null -> {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            Text("Loading questions...", color = Muted, fontSize = 14.sp)
+                        }
                         questionIds?.isEmpty() == true && fileLoadError == null ->
                             Text("This file contains no questions.", color = Muted, fontSize = 14.sp)
                     }

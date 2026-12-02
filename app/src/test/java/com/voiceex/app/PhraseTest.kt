@@ -460,6 +460,8 @@ class PhraseTest {
     fun checksExactInstalledOnDeviceLanguage() {
         assertTrue(isOnDeviceLanguageAvailable("en-US", setOf("en-US", "ru-RU")))
         assertFalse(isOnDeviceLanguageAvailable("en-US", setOf("en-GB", "ru-RU")))
+        assertTrue(isOnDeviceLanguageAvailable("de-DE", setOf("de")))
+        assertFalse(isOnDeviceLanguageAvailable("de-DE", setOf("de-AT")))
         assertFalse(isOnDeviceLanguageAvailable("en-US", emptySet()))
     }
 

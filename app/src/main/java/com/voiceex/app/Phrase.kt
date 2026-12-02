@@ -362,9 +362,15 @@ fun isClearRatingCommand(value: String, languageCode: String = "EN"): Boolean =
     normalizeSpeech(value) in commandSynonyms("clear_rating", languageCode)
 
 fun isOnDeviceLanguageAvailable(language: String, installedLanguages: Set<String>): Boolean {
-    val selectedLanguage = Locale.forLanguageTag(language).toLanguageTag()
+    val selectedLocale = Locale.forLanguageTag(language)
+    val selectedLanguage = selectedLocale.toLanguageTag()
     return installedLanguages.any { installed ->
-        Locale.forLanguageTag(installed).toLanguageTag().equals(selectedLanguage, ignoreCase = true)
+        val installedLocale = Locale.forLanguageTag(installed)
+        installedLocale.toLanguageTag().equals(selectedLanguage, ignoreCase = true) ||
+            installedLocale.language.equals(selectedLocale.language, ignoreCase = true) &&
+            (installedLocale.country.isEmpty() || selectedLocale.country.isEmpty()) &&
+            (installedLocale.script.isEmpty() || selectedLocale.script.isEmpty() ||
+                installedLocale.script.equals(selectedLocale.script, ignoreCase = true))
     }
 }
 
