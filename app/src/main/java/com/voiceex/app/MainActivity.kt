@@ -1549,6 +1549,17 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 "onEndOfSpeech: attempt=$attemptId, speechDurationMillis=$speechDurationMillis",
             )
             if (uiState.isActive) updateState { copy(recognitionStatus = "Processing the translation...") }
+            if (!uiState.segmentedRecognitionEnabled && latestPartialResults.isNotEmpty()) {
+                if (!finishRecognitionAttempt(attemptId)) return
+                val partialAlternatives = latestPartialResults
+                latestPartialResults = emptyList()
+                Log.d(
+                    "SpeechRecognition",
+                    "Processing partial alternatives at end of speech: attempt=$attemptId, " +
+                        "alternatives=${partialAlternatives.size}",
+                )
+                handleRecognition(listOf(ArrayList(partialAlternatives)))
+            }
         }
 
         override fun onError(error: Int) {
