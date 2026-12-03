@@ -442,18 +442,26 @@ class PhraseTest {
     }
 
     @Test
-    fun finalRecognitionCallbackUsesFullResultOrFallsBackToSegments() {
+    fun finalRecognitionCallbackPrefersPartialThenFinalAndFallsBackToSegments() {
         val segments = listOf(arrayListOf("first"), arrayListOf("second"))
 
         assertEquals(
-            listOf(arrayListOf("complete answer")),
-            recognitionResultsForFinalCallback(listOf("complete answer"), segments),
+            listOf(arrayListOf("partial answer")),
+            recognitionResultsForFinalCallback(
+                listOf("partial answer"),
+                listOf("final answer"),
+                segments,
+            ),
+        )
+        assertEquals(
+            listOf(arrayListOf("final answer")),
+            recognitionResultsForFinalCallback(emptyList(), listOf("final answer"), segments),
         )
         assertEquals(
             segments,
-            recognitionResultsForFinalCallback(emptyList(), segments),
+            recognitionResultsForFinalCallback(emptyList(), emptyList(), segments),
         )
-        assertTrue(recognitionResultsForFinalCallback(emptyList(), emptyList()).isEmpty())
+        assertTrue(recognitionResultsForFinalCallback(emptyList(), emptyList(), emptyList()).isEmpty())
     }
 
     @Test

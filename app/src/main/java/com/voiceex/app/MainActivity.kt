@@ -1600,18 +1600,25 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
         override fun onResults(results: Bundle?) {
             if (!finishRecognitionAttempt(attemptId)) return
-            val finalAlternatives = latestPartialResults
-            if (finalAlternatives.isEmpty() && recognizedSegments.isEmpty()) {
+            val finalAlternatives = results
+                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                .orEmpty()
+            val recognitionResults = recognitionResultsForFinalCallback(
+                latestPartialResults,
+                finalAlternatives,
+                recognizedSegments,
+            )
+            if (recognitionResults.isEmpty() || recognitionResults.all { it.isEmpty() }) {
                 Log.d("SpeechRecognition", "Ignored empty recognition result; practice remains active.")
                 recognizedSegments.clear()
                 latestPartialResults = emptyList()
                 return
             }
-            val recognitionResults = recognitionResultsForFinalCallback(finalAlternatives, recognizedSegments)
             Log.d(
                 "SpeechRecognition",
                 "onResults: attempt=$attemptId, segmented=${uiState.segmentedRecognitionEnabled}, " +
-                    "alternatives=${finalAlternatives.size}, segments=${recognizedSegments.size}",
+                    "partialAlternatives=${latestPartialResults.size}, finalAlternatives=${finalAlternatives.size}, " +
+                    "segments=${recognizedSegments.size}",
             )
             handleRecognition(recognitionResults)
             recognizedSegments.clear()
@@ -3641,14 +3648,17 @@ internal fun selectedRussianVoiceName(savedVoice: String?, availableVoices: List
         ?: ""
 
 internal fun recognitionResultsForFinalCallback(
+    partialAlternatives: List<String>,
     finalAlternatives: List<String>,
     recognizedSegments: List<ArrayList<String>>,
-): List<ArrayList<String>> =
-    if (finalAlternatives.isNotEmpty()) {
-        listOf(ArrayList(finalAlternatives))
+): List<ArrayList<String>> {
+    val alternatives = partialAlternatives.ifEmpty { finalAlternatives }
+    return if (alternatives.isNotEmpty()) {
+        listOf(ArrayList(alternatives))
     } else {
         recognizedSegments
     }
+}
 
 @Composable
 private fun Kicker(text: String) {
