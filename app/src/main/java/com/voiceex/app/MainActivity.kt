@@ -1573,7 +1573,11 @@ class MainActivity : androidx.activity.ComponentActivity() {
                     handleRecognition(listOf(ArrayList(partialAlternatives)))
                     return
                 }
-                Log.d("SpeechRecognition", "Ignored ERROR_NO_MATCH without partial alternatives.")
+                latestPartialResults = emptyList()
+                recognizedSegments.clear()
+                Log.d("SpeechRecognition", "Restarting listening after ERROR_NO_MATCH without partial alternatives.")
+                updateState { copy(recognitionStatus = "No speech was recognized. Listening again...") }
+                startListening(uiState.currentAnswerRecognitionLanguage)
                 return
             }
             val message = when (error) {
