@@ -1549,17 +1549,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 "onEndOfSpeech: attempt=$attemptId, speechDurationMillis=$speechDurationMillis",
             )
             if (uiState.isActive) updateState { copy(recognitionStatus = "Processing the translation...") }
-            if (!uiState.segmentedRecognitionEnabled && latestPartialResults.isNotEmpty()) {
-                if (!finishRecognitionAttempt(attemptId)) return
-                val partialAlternatives = latestPartialResults
-                latestPartialResults = emptyList()
-                Log.d(
-                    "SpeechRecognition",
-                    "Processing partial alternatives at end of speech: attempt=$attemptId, " +
-                        "alternatives=${partialAlternatives.size}",
-                )
-                handleRecognition(listOf(ArrayList(partialAlternatives)))
-            }
         }
 
         override fun onError(error: Int) {
@@ -1573,7 +1562,18 @@ class MainActivity : androidx.activity.ComponentActivity() {
             )
             if (!uiState.isActive) return
             if (error == SpeechRecognizer.ERROR_NO_MATCH) {
-                Log.d("SpeechRecognition", "Ignored ERROR_NO_MATCH; no retry will start.")
+                if (!uiState.segmentedRecognitionEnabled && latestPartialResults.any { it.isNotBlank() }) {
+                    val partialAlternatives = latestPartialResults.filter { it.isNotBlank() }
+                    latestPartialResults = emptyList()
+                    Log.d(
+                        "SpeechRecognition",
+                        "Processing partial alternatives after ERROR_NO_MATCH: attempt=$attemptId, " +
+                            "alternatives=${partialAlternatives.size}",
+                    )
+                    handleRecognition(listOf(ArrayList(partialAlternatives)))
+                    return
+                }
+                Log.d("SpeechRecognition", "Ignored ERROR_NO_MATCH without partial alternatives.")
                 return
             }
             val message = when (error) {
