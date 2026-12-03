@@ -1600,9 +1600,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
         override fun onResults(results: Bundle?) {
             if (!finishRecognitionAttempt(attemptId)) return
-            val finalAlternatives = results
-                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                .orEmpty()
+            val finalAlternatives = latestPartialResults
             if (finalAlternatives.isEmpty() && recognizedSegments.isEmpty()) {
                 Log.d("SpeechRecognition", "Ignored empty recognition result; practice remains active.")
                 recognizedSegments.clear()
