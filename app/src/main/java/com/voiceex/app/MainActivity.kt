@@ -1491,7 +1491,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 )
                 putExtra(
                     RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
-                    1000,
+                    2000,
                 )
             }
         }
