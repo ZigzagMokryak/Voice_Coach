@@ -1507,7 +1507,19 @@ class MainActivity : androidx.activity.ComponentActivity() {
             updateState { copy(recognitionStatus = "Starting speech recognition...") }
             speechRecognizer?.startListening(intent)
         } catch (error: RuntimeException) {
-            reportRecognitionFailure("Could not start speech recognition: ${error.message ?: "service error"}.")
+            recognitionAttemptId++
+            activeRecognitionAttemptId = null
+            speechRecognizer?.destroy()
+            speechRecognizer = null
+            speechRecognizerIsOnDevice = null
+            stopPracticeService()
+            updateState {
+                copy(
+                    isActive = false,
+                    isPaused = true,
+                    recognitionStatus = "Could not start speech recognition: ${error.message ?: "service error"}.",
+                )
+            }
         }
     }
 
@@ -1571,7 +1583,19 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 else ->
                     "Speech recognition failed. Press Resume to try again."
             }
-            reportRecognitionFailure("$message (Android recognition error $error).")
+            recognitionAttemptId++
+            activeRecognitionAttemptId = null
+            speechRecognizer?.destroy()
+            speechRecognizer = null
+            speechRecognizerIsOnDevice = null
+            stopPracticeService()
+            updateState {
+                copy(
+                    isActive = false,
+                    isPaused = true,
+                    recognitionStatus = "$message (Android recognition error $error).",
+                )
+            }
         }
 
         override fun onResults(results: Bundle?) {
@@ -1579,6 +1603,12 @@ class MainActivity : androidx.activity.ComponentActivity() {
             val finalAlternatives = results
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 .orEmpty()
+            if (finalAlternatives.isEmpty() && recognizedSegments.isEmpty()) {
+                Log.d("SpeechRecognition", "Ignored empty recognition result; practice remains active.")
+                recognizedSegments.clear()
+                latestPartialResults = emptyList()
+                return
+            }
             val recognitionResults = recognitionResultsForFinalCallback(finalAlternatives, recognizedSegments)
             Log.d(
                 "SpeechRecognition",
@@ -1614,6 +1644,12 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
         override fun onEndOfSegmentedSession() {
             if (!uiState.segmentedRecognitionEnabled) return
+            if (recognizedSegments.isEmpty() || recognizedSegments.all { it.isEmpty() }) {
+                Log.d("SpeechVG", "Ignored empty segmented session; practice remains active.")
+                finishRecognitionAttempt(attemptId)
+                recognizedSegments.clear()
+                return
+            }
             if (!finishRecognitionAttempt(attemptId)) return
 
             Log.d("SpeechVG", "Итог: $recognizedSegments")
@@ -1631,26 +1667,10 @@ class MainActivity : androidx.activity.ComponentActivity() {
         return true
     }
 
-    private fun reportRecognitionFailure(message: String) {
-        recognitionAttemptId++
-        activeRecognitionAttemptId = null
-        speechRecognizer?.destroy()
-        speechRecognizer = null
-        speechRecognizerIsOnDevice = null
-        stopPracticeService()
-        updateState {
-            copy(
-                isActive = false,
-                isPaused = true,
-                recognitionStatus = message,
-            )
-        }
-    }
-
     private fun handleRecognition(alternativesArray: List<ArrayList<String>>) {
         if (!uiState.isActive) return
         if (alternativesArray.isEmpty() || alternativesArray.all { it.isEmpty() }) {
-            reportRecognitionFailure("Speech service returned no transcription. Press Resume to try again.")
+            Log.d("SpeechRecognition", "Ignored empty recognition alternatives; practice remains active.")
             return
         }
         val languageCode = uiState.studyLanguageCode
