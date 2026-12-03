@@ -228,7 +228,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private var pendingSpeech: PendingSpeech? = null
     private var recognitionAttemptId = 0L
     private var activeRecognitionAttemptId: Long? = null
-    private var noMatchRecoveryActive = false
     private var recognitionSupportCheckId = 0L
     private var utteranceId: String? = null
     private var speechContinuation: (() -> Unit)? = null
@@ -1541,9 +1540,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
 
         override fun onError(error: Int) {
-            if (error == SpeechRecognizer.ERROR_NO_MATCH && uiState.isActive) {
-                noMatchRecoveryActive = true
-            }
             if (!finishRecognitionAttempt(attemptId)) return
             Log.e(
                 "SpeechRecognition",
@@ -1553,7 +1549,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 "partialResultCount=${latestPartialResults.size}",
             )
             if (!uiState.isActive) return
-            if (noMatchRecoveryActive) {
+            if (error == SpeechRecognizer.ERROR_NO_MATCH) {
+                updateState { copy(recognitionStatus = "No speech was recognized. Listening again...") }
                 startListening(uiState.currentAnswerRecognitionLanguage)
                 return
             }
@@ -1584,11 +1581,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 .orEmpty()
             val recognitionResults = recognitionResultsForFinalCallback(finalAlternatives, recognizedSegments)
-            if (recognitionResults.all { it.isEmpty() } && noMatchRecoveryActive) {
-                startListening(uiState.currentAnswerRecognitionLanguage)
-                return
-            }
-            if (recognitionResults.any { it.isNotEmpty() }) noMatchRecoveryActive = false
             Log.d(
                 "SpeechRecognition",
                 "onResults: attempt=$attemptId, segmented=${uiState.segmentedRecognitionEnabled}, " +
@@ -1623,15 +1615,9 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
         override fun onEndOfSegmentedSession() {
             if (!uiState.segmentedRecognitionEnabled) return
-            if (recognizedSegments.all { it.isEmpty() }) {
-                noMatchRecoveryActive = true
-                Log.d("SpeechVG", "Empty segmented session; waiting for final recognition result.")
-                return
-            }
             if (!finishRecognitionAttempt(attemptId)) return
 
             Log.d("SpeechVG", "Итог: $recognizedSegments")
-            noMatchRecoveryActive = false
             handleRecognition(recognizedSegments)
 
             recognizedSegments.clear()
@@ -1647,16 +1633,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun reportRecognitionFailure(message: String) {
-        if (noMatchRecoveryActive) {
-            updateState {
-                copy(
-                    isActive = true,
-                    isPaused = false,
-                    recognitionStatus = message,
-                )
-            }
-            return
-        }
         recognitionAttemptId++
         activeRecognitionAttemptId = null
         speechRecognizer?.destroy()
@@ -1675,8 +1651,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private fun handleRecognition(alternativesArray: List<ArrayList<String>>) {
         if (!uiState.isActive) return
         if (alternativesArray.isEmpty() || alternativesArray.all { it.isEmpty() }) {
-            noMatchRecoveryActive = true
-            startListening(uiState.currentAnswerRecognitionLanguage)
+            reportRecognitionFailure("Speech service returned no transcription. Press Resume to try again.")
             return
         }
         val languageCode = uiState.studyLanguageCode
@@ -2058,7 +2033,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun cancelRecognition() {
-        noMatchRecoveryActive = false
         finishRecognitionSupportCheck()
         val hadActiveAttempt = activeRecognitionAttemptId != null
         recognitionAttemptId++
