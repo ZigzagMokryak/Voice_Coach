@@ -226,9 +226,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private var textToSpeechReady = false
     private var textToSpeechInitializationFailed = false
     private var pendingSpeech: PendingSpeech? = null
-    private var recognitionAttemptId = 0L
-    private var activeRecognitionAttemptId: Long? = null
-    private var recognitionFinalCallbackTimeout: Runnable? = null
+    private var nextRecognitionAttemptId = 0L
+    private var activeRecognitionAttempt: RecognitionAttempt? = null
     private var recognitionSupportCheckId = 0L
     private var utteranceId: String? = null
     private var speechContinuation: (() -> Unit)? = null
@@ -240,6 +239,12 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private var lastCompletedSessionId: Long? = null
     private var currentSessionQuestionId: Long? = null
     private var isWorkingOnMistakes = false
+
+    private class RecognitionAttempt(val id: Long) {
+        var latestPartialResults = emptyList<String>()
+        val recognizedSegments = mutableListOf<ArrayList<String>>()
+        var finalCallbackTimeout: Runnable? = null
+    }
 
     private val microphonePermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -1496,20 +1501,19 @@ class MainActivity : androidx.activity.ComponentActivity() {
             }
         }
         try {
-            val attemptId = ++recognitionAttemptId
-            activeRecognitionAttemptId = attemptId
+            val attempt = RecognitionAttempt(++nextRecognitionAttemptId)
+            activeRecognitionAttempt = attempt
             Log.d(
                 "SpeechRecognition",
-                "startListening: attempt=$attemptId, language=$language, " +
+                "startListening: attempt=${attempt.id}, language=$language, " +
                     "completeSilenceMillis=$completeSilenceMillis, " +
                     "segmented=${uiState.segmentedRecognitionEnabled}, onDevice=$speechRecognizerIsOnDevice",
             )
-            speechRecognizer?.setRecognitionListener(createRecognitionListener(attemptId))
+            speechRecognizer?.setRecognitionListener(createRecognitionListener(attempt))
             updateState { copy(recognitionStatus = "Starting speech recognition...") }
             speechRecognizer?.startListening(intent)
         } catch (error: RuntimeException) {
-            recognitionAttemptId++
-            activeRecognitionAttemptId = null
+            activeRecognitionAttempt = null
             speechRecognizer?.destroy()
             speechRecognizer = null
             speechRecognizerIsOnDevice = null
@@ -1524,82 +1528,88 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
     }
 
-    private fun createRecognitionListener(attemptId: Long) = object : RecognitionListener {
+    private fun createRecognitionListener(attempt: RecognitionAttempt) = object : RecognitionListener {
         private var speechStartedAtElapsedRealtime: Long? = null
 
         override fun onReadyForSpeech(params: Bundle?) {
-            if (activeRecognitionAttemptId != attemptId) return
+            if (activeRecognitionAttempt !== attempt) return
             updateState { copy(recognitionStatus = "Listening for the English translation...") }
         }
 
         override fun onBeginningOfSpeech() {
-            if (activeRecognitionAttemptId != attemptId) return
+            if (activeRecognitionAttempt !== attempt) return
             speechStartedAtElapsedRealtime = android.os.SystemClock.elapsedRealtime()
-            Log.d("SpeechRecognition", "onBeginningOfSpeech: attempt=$attemptId")
+            Log.d("SpeechRecognition", "onBeginningOfSpeech: attempt=${attempt.id}")
             updateState { copy(recognitionStatus = "Audio detected. Recognizing the translation...") }
         }
         override fun onRmsChanged(rmsdB: Float) = Unit
         override fun onBufferReceived(buffer: ByteArray?) = Unit
         override fun onEndOfSpeech() {
-            if (activeRecognitionAttemptId != attemptId) return
+            if (activeRecognitionAttempt !== attempt) return
             val speechDurationMillis = speechStartedAtElapsedRealtime?.let {
                 android.os.SystemClock.elapsedRealtime() - it
             }
             Log.d(
                 "SpeechRecognition",
-                "onEndOfSpeech: attempt=$attemptId, speechDurationMillis=$speechDurationMillis",
+                "onEndOfSpeech: attempt=${attempt.id}, speechDurationMillis=$speechDurationMillis",
             )
             if (uiState.isActive) {
                 updateState { copy(recognitionStatus = "Processing the translation...") }
                 if (!uiState.segmentedRecognitionEnabled) {
-                    cancelRecognitionFinalCallbackTimeout()
                     val timeout = Runnable {
-                        if (!uiState.isActive || !finishRecognitionAttempt(attemptId)) return@Runnable
+                        if (!uiState.isActive || !finishRecognitionAttempt(attempt)) return@Runnable
+                        val partialAlternatives =
+                            attempt.latestPartialResults.filter { it.isNotBlank() }
                         Log.w(
                             "SpeechRecognition",
-                            "No final callback received; restarting recognizer after timeout: attempt=$attemptId",
+                            "No final callback received before timeout: attempt=${attempt.id}, " +
+                                "partialAlternatives=${partialAlternatives.size}",
                         )
-                        latestPartialResults = emptyList()
-                        recognizedSegments.clear()
+                        attempt.recognizedSegments.clear()
                         speechRecognizer?.cancel()
                         speechRecognizer?.destroy()
                         speechRecognizer = null
                         speechRecognizerIsOnDevice = null
-                        updateState {
-                            copy(recognitionStatus = "Recognition timed out. Listening again...")
+                        if (partialAlternatives.isNotEmpty()) {
+                            handleRecognition(listOf(ArrayList(partialAlternatives)))
+                        } else {
+                            updateState {
+                                copy(recognitionStatus = "Recognition timed out. Listening again...")
+                            }
+                            startListening(uiState.currentAnswerRecognitionLanguage)
                         }
-                        startListening(uiState.currentAnswerRecognitionLanguage)
                     }
-                    recognitionFinalCallbackTimeout = timeout
+                    attempt.finalCallbackTimeout = timeout
                     mainHandler.postDelayed(timeout, RECOGNITION_FINAL_CALLBACK_TIMEOUT_MILLIS)
                 }
             }
         }
 
         override fun onError(error: Int) {
-            if (!finishRecognitionAttempt(attemptId)) return
+            if (!finishRecognitionAttempt(attempt)) return
             Log.e(
                 "SpeechRecognition",
                 "Recognition failed: code=$error, language=${uiState.currentAnswerRecognitionLanguage}, " +
                     "onDevice=$speechRecognizerIsOnDevice, segmented=${uiState.segmentedRecognitionEnabled}, " +
                     "speechStarted=${speechStartedAtElapsedRealtime != null}, " +
-                "partialResultCount=${latestPartialResults.size}",
+                "partialResultCount=${attempt.latestPartialResults.size}",
             )
             if (!uiState.isActive) return
             if (error == SpeechRecognizer.ERROR_NO_MATCH) {
-                if (!uiState.segmentedRecognitionEnabled && latestPartialResults.any { it.isNotBlank() }) {
-                    val partialAlternatives = latestPartialResults.filter { it.isNotBlank() }
-                    latestPartialResults = emptyList()
+                if (!uiState.segmentedRecognitionEnabled &&
+                    attempt.latestPartialResults.any { it.isNotBlank() }
+                ) {
+                    val partialAlternatives = attempt.latestPartialResults.filter { it.isNotBlank() }
                     Log.d(
                         "SpeechRecognition",
-                        "Processing partial alternatives after ERROR_NO_MATCH: attempt=$attemptId, " +
+                        "Processing partial alternatives after ERROR_NO_MATCH: attempt=${attempt.id}, " +
                             "alternatives=${partialAlternatives.size}",
                     )
                     handleRecognition(listOf(ArrayList(partialAlternatives)))
                     return
                 }
-                latestPartialResults = emptyList()
-                recognizedSegments.clear()
+                attempt.latestPartialResults = emptyList()
+                attempt.recognizedSegments.clear()
                 Log.d("SpeechRecognition", "Restarting listening after ERROR_NO_MATCH without partial alternatives.")
                 updateState { copy(recognitionStatus = "No speech was recognized. Listening again...") }
                 startListening(uiState.currentAnswerRecognitionLanguage)
@@ -1623,8 +1633,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 else ->
                     "Speech recognition failed. Press Resume to try again."
             }
-            recognitionAttemptId++
-            activeRecognitionAttemptId = null
             speechRecognizer?.destroy()
             speechRecognizer = null
             speechRecognizerIsOnDevice = null
@@ -1639,19 +1647,19 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
 
         override fun onResults(results: Bundle?) {
-            if (!finishRecognitionAttempt(attemptId)) return
+            if (!finishRecognitionAttempt(attempt)) return
             val finalAlternatives = results
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 .orEmpty()
             val recognitionResults = recognitionResultsForFinalCallback(
-                latestPartialResults,
+                attempt.latestPartialResults,
                 finalAlternatives,
-                recognizedSegments,
+                attempt.recognizedSegments,
             )
             if (recognitionResults.isEmpty() || recognitionResults.all { it.isEmpty() }) {
                 Log.d("SpeechRecognition", "Empty recognition result; restarting listening.")
-                recognizedSegments.clear()
-                latestPartialResults = emptyList()
+                attempt.recognizedSegments.clear()
+                attempt.latestPartialResults = emptyList()
                 if (uiState.isActive) {
                     updateState { copy(recognitionStatus = "No speech was recognized. Listening again...") }
                     startListening(uiState.currentAnswerRecognitionLanguage)
@@ -1660,66 +1668,59 @@ class MainActivity : androidx.activity.ComponentActivity() {
             }
             Log.d(
                 "SpeechRecognition",
-                "onResults: attempt=$attemptId, segmented=${uiState.segmentedRecognitionEnabled}, " +
-                    "partialAlternatives=${latestPartialResults.size}, finalAlternatives=${finalAlternatives.size}, " +
-                    "segments=${recognizedSegments.size}",
+                "onResults: attempt=${attempt.id}, segmented=${uiState.segmentedRecognitionEnabled}, " +
+                    "partialAlternatives=${attempt.latestPartialResults.size}, " +
+                    "finalAlternatives=${finalAlternatives.size}, " +
+                    "segments=${attempt.recognizedSegments.size}",
             )
             handleRecognition(recognitionResults)
-            recognizedSegments.clear()
-            latestPartialResults = emptyList()
+            attempt.recognizedSegments.clear()
+            attempt.latestPartialResults = emptyList()
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
-            if (activeRecognitionAttemptId != attemptId) return
-            latestPartialResults = partialResults
+            if (activeRecognitionAttempt !== attempt) return
+            attempt.latestPartialResults = partialResults
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.takeIf { it.isNotEmpty() }
                 ?.toList()
                 .orEmpty()
         }
 
-        private val recognizedSegments = mutableListOf<ArrayList<String>>()
-        private var latestPartialResults = emptyList<String>()
-
         override fun onSegmentResults(segmentResults: Bundle) {
-            if (activeRecognitionAttemptId != attemptId || !uiState.segmentedRecognitionEnabled) return
+            if (activeRecognitionAttempt !== attempt || !uiState.segmentedRecognitionEnabled) return
             val alternatives =
                 segmentResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
 
             Log.d("SpeechVG", "onSegmentResults: $alternatives")
 
-            alternatives?.let { recognizedSegments.add(it) }
+            alternatives?.let { attempt.recognizedSegments.add(it) }
         }
 
         override fun onEndOfSegmentedSession() {
             if (!uiState.segmentedRecognitionEnabled) return
-            if (recognizedSegments.isEmpty() || recognizedSegments.all { it.isEmpty() }) {
+            if (attempt.recognizedSegments.isEmpty() || attempt.recognizedSegments.all { it.isEmpty() }) {
                 Log.d("SpeechVG", "Ignored empty segmented session; practice remains active.")
-                finishRecognitionAttempt(attemptId)
-                recognizedSegments.clear()
+                finishRecognitionAttempt(attempt)
+                attempt.recognizedSegments.clear()
                 return
             }
-            if (!finishRecognitionAttempt(attemptId)) return
+            if (!finishRecognitionAttempt(attempt)) return
 
-            Log.d("SpeechVG", "Итог: $recognizedSegments")
-            handleRecognition(recognizedSegments)
+            Log.d("SpeechVG", "Итог: ${attempt.recognizedSegments}")
+            handleRecognition(attempt.recognizedSegments)
 
-            recognizedSegments.clear()
+            attempt.recognizedSegments.clear()
         }
         override fun onEvent(eventType: Int, params: Bundle?) = Unit
     }
 
-    private fun finishRecognitionAttempt(attemptId: Long): Boolean {
-        if (activeRecognitionAttemptId != attemptId) return false
-        activeRecognitionAttemptId = null
-        recognitionAttemptId++
-        cancelRecognitionFinalCallbackTimeout()
+    private fun finishRecognitionAttempt(attempt: RecognitionAttempt): Boolean {
+        if (activeRecognitionAttempt !== attempt) return false
+        activeRecognitionAttempt = null
+        attempt.finalCallbackTimeout?.let(mainHandler::removeCallbacks)
+        attempt.finalCallbackTimeout = null
         return true
-    }
-
-    private fun cancelRecognitionFinalCallbackTimeout() {
-        recognitionFinalCallbackTimeout?.let(mainHandler::removeCallbacks)
-        recognitionFinalCallbackTimeout = null
     }
 
     private fun handleRecognition(alternativesArray: List<ArrayList<String>>) {
@@ -2108,11 +2109,11 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
     private fun cancelRecognition() {
         finishRecognitionSupportCheck()
-        cancelRecognitionFinalCallbackTimeout()
-        val hadActiveAttempt = activeRecognitionAttemptId != null
-        recognitionAttemptId++
-        activeRecognitionAttemptId = null
-        if (hadActiveAttempt) speechRecognizer?.cancel()
+        val attempt = activeRecognitionAttempt
+        activeRecognitionAttempt = null
+        attempt?.finalCallbackTimeout?.let(mainHandler::removeCallbacks)
+        attempt?.finalCallbackTimeout = null
+        if (attempt != null) speechRecognizer?.cancel()
     }
 
     private fun stopPractice() {
