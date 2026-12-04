@@ -228,6 +228,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private var pendingSpeech: PendingSpeech? = null
     private var recognitionAttemptId = 0L
     private var activeRecognitionAttemptId: Long? = null
+    private var recognitionFinalCallbackTimeout: Runnable? = null
     private var recognitionSupportCheckId = 0L
     private var utteranceId: String? = null
     private var speechContinuation: (() -> Unit)? = null
@@ -1548,7 +1549,31 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 "SpeechRecognition",
                 "onEndOfSpeech: attempt=$attemptId, speechDurationMillis=$speechDurationMillis",
             )
-            if (uiState.isActive) updateState { copy(recognitionStatus = "Processing the translation...") }
+            if (uiState.isActive) {
+                updateState { copy(recognitionStatus = "Processing the translation...") }
+                if (!uiState.segmentedRecognitionEnabled) {
+                    cancelRecognitionFinalCallbackTimeout()
+                    val timeout = Runnable {
+                        if (!uiState.isActive || !finishRecognitionAttempt(attemptId)) return@Runnable
+                        Log.w(
+                            "SpeechRecognition",
+                            "No final callback received; restarting recognizer after timeout: attempt=$attemptId",
+                        )
+                        latestPartialResults = emptyList()
+                        recognizedSegments.clear()
+                        speechRecognizer?.cancel()
+                        speechRecognizer?.destroy()
+                        speechRecognizer = null
+                        speechRecognizerIsOnDevice = null
+                        updateState {
+                            copy(recognitionStatus = "Recognition timed out. Listening again...")
+                        }
+                        startListening(uiState.currentAnswerRecognitionLanguage)
+                    }
+                    recognitionFinalCallbackTimeout = timeout
+                    mainHandler.postDelayed(timeout, RECOGNITION_FINAL_CALLBACK_TIMEOUT_MILLIS)
+                }
+            }
         }
 
         override fun onError(error: Int) {
@@ -1688,7 +1713,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
         if (activeRecognitionAttemptId != attemptId) return false
         activeRecognitionAttemptId = null
         recognitionAttemptId++
+        cancelRecognitionFinalCallbackTimeout()
         return true
+    }
+
+    private fun cancelRecognitionFinalCallbackTimeout() {
+        recognitionFinalCallbackTimeout?.let(mainHandler::removeCallbacks)
+        recognitionFinalCallbackTimeout = null
     }
 
     private fun handleRecognition(alternativesArray: List<ArrayList<String>>) {
@@ -2077,6 +2108,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
     private fun cancelRecognition() {
         finishRecognitionSupportCheck()
+        cancelRecognitionFinalCallbackTimeout()
         val hadActiveAttempt = activeRecognitionAttemptId != null
         recognitionAttemptId++
         activeRecognitionAttemptId = null
@@ -2309,6 +2341,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         private const val STUDY_VOICE_KEY_PREFIX = "voicePractice.studyVoice"
         private const val OFFLINE_RECOGNITION_KEY = "voicePractice.offlineRecognition"
         private const val SEGMENTED_RECOGNITION_KEY = "voicePractice.segmentedRecognition"
+        private const val RECOGNITION_FINAL_CALLBACK_TIMEOUT_MILLIS = 15_000L
         private const val RECOGNITION_COMPLETE_SILENCE_KEY = "voicePractice.recognitionCompleteSilenceHalfSeconds"
         private const val LEGACY_RECOGNITION_SILENCE_KEY = "voicePractice.answerCheckDelayHalfSeconds"
         private const val WORK_ON_MISTAKES_REPETITIONS_KEY = "voicePractice.workOnMistakesRepetitions"
