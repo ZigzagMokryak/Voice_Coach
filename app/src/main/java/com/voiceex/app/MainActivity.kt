@@ -1624,9 +1624,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 recognizedSegments,
             )
             if (recognitionResults.isEmpty() || recognitionResults.all { it.isEmpty() }) {
-                Log.d("SpeechRecognition", "Ignored empty recognition result; practice remains active.")
+                Log.d("SpeechRecognition", "Empty recognition result; restarting listening.")
                 recognizedSegments.clear()
                 latestPartialResults = emptyList()
+                if (uiState.isActive) {
+                    updateState { copy(recognitionStatus = "No speech was recognized. Listening again...") }
+                    startListening(uiState.currentAnswerRecognitionLanguage)
+                }
                 return
             }
             Log.d(
