@@ -406,13 +406,13 @@ class PhraseTest {
 
     @Test
     fun recognitionSilenceSliderMapsToRecognizerMilliseconds() {
-        assertEquals(0, recognitionCompleteSilenceMillis(0))
-        assertEquals(500, recognitionCompleteSilenceMillis(1))
-        assertEquals(2_500, recognitionCompleteSilenceMillis(5))
-        assertEquals(5_000, recognitionCompleteSilenceMillis(10))
-        assertEquals(10_000, recognitionCompleteSilenceMillis(20))
-        assertEquals(0, recognitionCompleteSilenceMillis(-1))
-        assertEquals(10_000, recognitionCompleteSilenceMillis(21))
+        assertEquals(0L, recognitionCompleteSilenceMillis(0))
+        assertEquals(500L, recognitionCompleteSilenceMillis(1))
+        assertEquals(2_500L, recognitionCompleteSilenceMillis(5))
+        assertEquals(5_000L, recognitionCompleteSilenceMillis(10))
+        assertEquals(10_000L, recognitionCompleteSilenceMillis(20))
+        assertEquals(0L, recognitionCompleteSilenceMillis(-1))
+        assertEquals(10_000L, recognitionCompleteSilenceMillis(21))
     }
 
     @Test
